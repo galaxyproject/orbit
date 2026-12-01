@@ -25,6 +25,10 @@ Ranked search over every GTN tutorial. Takes `query` in plain words, plus option
 Every query word must match somewhere, which keeps results tight. When nothing matches all of
 them the search relaxes rather than returning empty, and says so with `relaxed: true`.
 
+GTN marks unfinished material with `draft: true`. Drafts are ranked well below finished
+tutorials but not hidden — for some queries the only GTN material that exists is a draft — and
+every result that is one says so, as does `top_hit_is_draft` when the best match is unfinished.
+
 ### `gtn_find_workflow`
 
 The same search, returning the workflows attached to the matching tutorials. Each result carries
@@ -45,8 +49,24 @@ workflows, search the [IWC](https://iwc.galaxyproject.org) registry instead.
 }
 ```
 
+Until the first release reaches npm, point it at a checkout instead:
+
+```jsonc
+{
+  "mcpServers": {
+    "gtn": { "command": "node", "args": ["/path/to/orbit/packages/gtn-mcp/bin/gtn-mcp.js"] },
+  },
+}
+```
+
 `GTN_MCP_CACHE_DIR` overrides where the index is cached; the default is the usual per-user cache
-directory. `gtn-mcp --build-index` builds it up front instead of on first search.
+directory. `gtn-mcp --build-index` builds it up front instead of on first search — useful from a
+postinstall step or a cron entry. It exits 0 on a complete index, 2 if some GTN topics could not
+be read, and 1 if the build failed outright.
+
+If a topic cannot be read, the index is still built and searched, but every result carries an
+`index_partial` field naming the missing topics, and a partial build is not written over a
+complete cached one.
 
 ## Notes
 
@@ -57,6 +77,8 @@ Orbit itself does **not** run this server. It calls the same search in-process (
 `extensions/orbit/tools.ts`), because Orbit's browser and web shells cannot spawn a subprocess
 and the in-process path works in all three. Both sit on one implementation in `shared/gtn-index.js`.
 
-That shared import is by relative path, so this package is not yet publishable as it stands —
-publishing needs a step that copies `shared/gtn-index.js` and `shared/gtn-index-cache.js` into
-the package. That is deliberately left undone until someone wants it on npm.
+`lib/vendor/` holds the copy of that shared code this package publishes with, so the tarball is
+self-contained and has no runtime dependencies. It is generated — run `npm run sync:gtn-mcp-vendor`
+from the repo root after changing anything under `shared/`, and commit the result. CI fails on
+drift via `npm run check:gtn-mcp-vendor`, and `npm pack` re-checks it. Never edit `lib/vendor/`
+by hand.

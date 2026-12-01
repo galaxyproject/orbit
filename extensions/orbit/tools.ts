@@ -60,7 +60,6 @@ import {
   isReservedRepo,
   readBundledRepoFile,
 } from "./vendor-skills";
-import path from "node:path";
 import { GTN_API, gtnPageText, gtnTopics, gtnTutorials, gtnUrl } from "../../shared/gtn.js";
 import {
   gtnFindTutorials,
@@ -71,7 +70,7 @@ import {
   gtnTutorialsForTool,
 } from "../../shared/gtn-index.js";
 import { loadGtnIndex } from "../../shared/gtn-index-cache.js";
-import { resolveStateDir } from "../../shared/state-dir.js";
+import { orbitGtnIndexStore } from "./gtn-index-store";
 import type { GalaxyToolFamily } from "../../shared/galaxy-tool-family.js";
 
 /**
@@ -100,11 +99,6 @@ function requireLabel(label: string): string {
  */
 function stripGtnHtml(html: string): string {
   return gtnPageText(html);
-}
-
-/** Orbit keeps the GTN index beside its other caches: `<state dir>/cache/gtn/index.json`. */
-function gtnIndexFile(): string {
-  return path.join(resolveStateDir(), "cache", "gtn", "index.json");
 }
 
 /**
@@ -335,7 +329,7 @@ instant.`,
     }),
     async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
       try {
-        const index = await loadGtnIndex({ cacheFile: gtnIndexFile(), signal });
+        const index = await loadGtnIndex({ store: orbitGtnIndexStore(), signal });
         const found = gtnFindTutorials(index, params);
         return {
           content: [{ type: "text", text: JSON.stringify(found, null, 2) }],
@@ -392,7 +386,7 @@ tests_only limits results to workflows GTN covers with automated tests.`,
     }),
     async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
       try {
-        const index = await loadGtnIndex({ cacheFile: gtnIndexFile(), signal });
+        const index = await loadGtnIndex({ store: orbitGtnIndexStore(), signal });
         const found = gtnFindWorkflows(index, params);
         return {
           content: [{ type: "text", text: JSON.stringify(found, null, 2) }],
@@ -445,7 +439,7 @@ import by hand if that is what they want.`,
     }),
     async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
       try {
-        const index = await loadGtnIndex({ cacheFile: gtnIndexFile(), signal });
+        const index = await loadGtnIndex({ store: orbitGtnIndexStore(), signal });
         const result = await gtnGetWorkflow(index, params, {
           fetchJson: async (url) => {
             const resp = await fetch(url, { signal });
@@ -530,7 +524,7 @@ before guessing. Answers from the local GTN index, so it costs nothing after the
     }),
     async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
       try {
-        const index = await loadGtnIndex({ cacheFile: gtnIndexFile(), signal });
+        const index = await loadGtnIndex({ store: orbitGtnIndexStore(), signal });
         const found = gtnTutorialsForTool(index, params);
         return {
           content: [{ type: "text", text: JSON.stringify(found, null, 2) }],
@@ -578,7 +572,7 @@ says nothing about a private or institutional Galaxy.`,
     }),
     async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
       try {
-        const index = await loadGtnIndex({ cacheFile: gtnIndexFile(), signal });
+        const index = await loadGtnIndex({ store: orbitGtnIndexStore(), signal });
         const result = await gtnServersForTool(index, params.tool, {
           fetchJson: async (url) => {
             const resp = await fetch(url, { signal });
@@ -688,7 +682,7 @@ the GTN's phylogeny material uses RAxML, not IQ-TREE or FastTree.`,
     }),
     async execute(_toolCallId, params, signal, _onUpdate, _ctx) {
       try {
-        const index = await loadGtnIndex({ cacheFile: gtnIndexFile(), signal });
+        const index = await loadGtnIndex({ store: orbitGtnIndexStore(), signal });
         const result = gtnLearningPath(index, params);
         return {
           content: [{ type: "text", text: JSON.stringify(result, null, 2) }],

@@ -18,6 +18,7 @@
     "extensions/orbit/galaxy-upload.ts -> fs",
     "extensions/orbit/git.ts -> child_process",
     "extensions/orbit/git.ts -> fs",
+    "extensions/orbit/gtn-index-store.ts -> node:fs",
     "extensions/orbit/instructions-command.ts -> fs",
     "extensions/orbit/lesson-command.ts -> node:fs",
     "extensions/orbit/lessons/counters.ts -> node:fs",
@@ -70,7 +71,6 @@
     "shared/custom-provider.js -> node:fs",
     "shared/dashboard-layout-store.js -> node:fs",
     "shared/dashboard-layout-store.js -> node:fs/promises",
-    "shared/gtn-index-cache.js -> node:fs",
     "shared/known-provider.js -> node:fs",
     "shared/orbit-config.js -> node:fs",
     "shared/state-dir.js -> node:fs"

@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -220,10 +221,8 @@ describe("gtn-mcp stdio entry point", () => {
    * things the protocol layer cannot: a stray write to stdout corrupting the stream, a crash on
    * a bad line, the handshake over a real pipe.
    *
-   * It does NOT cover the drain-on-close path in the bin. Losing a reply when stdin closes only
-   * shows up for a tool slow enough to still be in flight, and every tool that is reaches the
-   * network -- so reproducing it here would mean a test that fetches from training.galaxyproject.org.
-   * That path was verified by hand against the live API instead.
+   * The drain-on-close path has its own describe block below, which stubs the network rather
+   * than reaching training.galaxyproject.org.
    */
   async function run(requests: unknown[], cacheDir: string): Promise<Record<string, any>> {
     const bin = path.join(__dirname, "..", "packages", "gtn-mcp", "bin", "gtn-mcp.js");
@@ -343,4 +342,61 @@ describe("gtn-mcp learning path", () => {
     expect(body.tutorials[0].id).toBe("assembly/chloroplast");
     expect(body.start_here.id).toBe("assembly/basics");
   });
+});
+
+describe("gtn-mcp --build-index", () => {
+  /**
+   * `--build-index` exists to pay the one slow call up front, from a postinstall step or a cron
+   * entry -- and both of those close stdin. The bin registered the build outside the set of work
+   * it drains on close, so `gtn-mcp --build-index < /dev/null` found nothing pending, exited 0 in
+   * half a second, wrote no index and printed no error. Reported by dSizovs reviewing #665.
+   *
+   * The build is stubbed through `--import` rather than left to hit the live API, so this is a
+   * test of the drain and not of GTN's uptime.
+   */
+  const STUB = `
+    const topics = { assembly: { title: "Assembly" } };
+    const material = {
+      id: "assembly/t1", title: "Assembling things", type: "tutorial",
+      url: "/topics/assembly/tutorials/t1/tutorial.html", tools: [], workflows: [],
+    };
+    globalThis.fetch = async (url) => {
+      // Slow enough that an exit-on-close would land before it, which is the bug.
+      await new Promise((r) => setTimeout(r, 150));
+      const body = String(url).endsWith("topics.json")
+        ? topics
+        : { title: "Assembly", materials: [material] };
+      return { ok: true, status: 200, json: async () => body };
+    };
+  `;
+
+  async function buildIndex(dir: string): Promise<{ code: number | null; stderr: string }> {
+    const stub = path.join(dir, "stub.mjs");
+    fs.writeFileSync(stub, STUB);
+    const bin = path.join(__dirname, "..", "packages", "gtn-mcp", "bin", "gtn-mcp.js");
+    const child = spawn(
+      process.execPath,
+      ["--import", pathToFileURL(stub).href, bin, "--build-index"],
+      { env: { ...process.env, GTN_MCP_CACHE_DIR: dir }, stdio: ["pipe", "pipe", "pipe"] },
+    );
+    let stderr = "";
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (c) => (stderr += c));
+    child.stdin.end(); // the whole point: stdin closes immediately
+    const code = await new Promise<number | null>((resolve) => child.on("close", resolve));
+    return { code, stderr };
+  }
+
+  it("writes the index even though stdin closed before the build finished", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "gtn-build-"));
+    try {
+      const { code, stderr } = await buildIndex(dir);
+      expect(stderr).toMatch(/indexed 1 materials/);
+      expect(code).toBe(0);
+      const written = JSON.parse(fs.readFileSync(path.join(dir, "index.json"), "utf-8"));
+      expect(written.materials).toHaveLength(1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 20000);
 });

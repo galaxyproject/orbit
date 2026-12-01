@@ -12,11 +12,15 @@ import {
   gtnGetWorkflow,
   gtnServersForTool,
   gtnTutorialsForTool,
-} from "../../../shared/gtn-index.js";
-import { gtnUrl } from "../../../shared/gtn.js";
+} from "./vendor/gtn-index.js";
+import { gtnUrl } from "./vendor/gtn.js";
+import { readFileSync } from "node:fs";
 
 export const SERVER_NAME = "gtn";
-export const SERVER_VERSION = "0.1.0";
+/** Read from package.json rather than restated here, so the two cannot drift. */
+export const SERVER_VERSION = JSON.parse(
+  readFileSync(new URL("../package.json", import.meta.url), "utf-8"),
+).version;
 
 /** Revisions of the MCP spec this server knows how to answer. Newest first. */
 const PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];

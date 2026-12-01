@@ -26,5 +26,8 @@
   ],
   "bin": {
     "gtn-mcp": "./bin/gtn-mcp.js"
+  },
+  "scripts": {
+    "prepack": "node ../../scripts/sync-gtn-mcp-vendor.mjs --check"
   }
 }

@@ -1,29 +1,47 @@
 /**
- * The GTN index, and where it lives between sessions. Node-only: it is the one piece of the GTN
- * core that touches the filesystem, so a browser shell uses `buildGtnIndex` directly instead.
+ * The GTN index's freshness policy: when a cached index may be served, when it must be rebuilt,
+ * and what happens when a rebuild fails. Shell-neutral.
  *
- * Building it costs ~35 requests and ~26MB off training.galaxyproject.org (shared/gtn-index.js
- * explains why there is no cheaper way), so it is built once and kept at
- * `<state dir>/cache/gtn/index.json` for a day. A session that has already loaded it holds it in
- * memory as well, because the file is about a megabyte and re-parsing it on every search would
- * undo most of the point.
+ * Nothing here touches the filesystem. Building the index costs ~35 requests and ~26MB off
+ * training.galaxyproject.org (shared/gtn-index.js explains why there is no cheaper way), so it is
+ * built once and kept; *where* it is kept is the shell's business and arrives as a `GtnIndexStore`
+ * -- a file under Orbit's state dir, a file under the MCP server's cache dir, IndexedDB in a
+ * browser worker. The store moves bytes and reports an age; every rule below lives here, so the
+ * shells cannot drift apart on them.
+ *
+ * This module is in the browser's import graph (`shared/` carries only a handful of Node edges and
+ * pi-host.orbit.test.ts pins them), which is why the fs lives behind the seam rather than here.
  */
 
-import fs from "node:fs";
-import path from "node:path";
 import { GTN_INDEX_VERSION, buildGtnIndex } from "./gtn-index.js";
 
-const TTL_MS = 24 * 60 * 60 * 1000;
+/** How long a built index is served before it is rebuilt. */
+export const GTN_INDEX_TTL_MS = 24 * 60 * 60 * 1000;
 
 /**
- * Where the index is kept is the host's business -- Orbit puts it under its state dir, the MCP
- * server under its own -- so the path comes in rather than being decided here. Everything else
- * about the cache is the same wherever it runs.
+ * How long a *stale* index is served after a failed rebuild before another rebuild is attempted.
+ *
+ * Serving yesterday's tutorials beats erroring, but only until GTN is reachable again. Without
+ * this the first outage pinned the stale copy for the life of the process: the memo was set and
+ * never re-checked, so a session that happened to start during a blip never saw GTN recover.
+ */
+export const GTN_INDEX_STALE_RETRY_MS = 10 * 60 * 1000;
+
+/**
+ * @typedef {object} GtnIndexStore
+ * @property {() => { index: any, ageMs: number } | undefined} read
+ *   The stored index and how old it is, or undefined when there is nothing readable. Age is the
+ *   store's business: a file uses its mtime.
+ * @property {(index: any) => void} write
+ *   Replace the stored index. Must not throw -- a store that cannot write costs a rebuild later,
+ *   which is not worth failing a search over.
+ * @property {string} key
+ *   Identifies the storage location, so two callers onto the same store share one build.
  */
 
-/** @type {Map<string, any>} Held for the life of the process, keyed by cache file. */
+/** @type {Map<string, { index: any, at: number, stale: boolean }>} */
 const memo = new Map();
-/** @type {Map<string, Promise<any>>} Builds in flight, so two callers share one. */
+/** @type {Map<string, Promise<any>>} */
 const inFlight = new Map();
 
 /** Drop the in-memory copy. Tests use it; nothing in a session needs to. */
@@ -32,94 +50,142 @@ export function resetGtnIndexMemo() {
   inFlight.clear();
 }
 
-/** The cached index if it is present, current and fresh, else undefined. @param {string} file */
-function readCache(file) {
-  try {
-    const stat = fs.statSync(file);
-    if (Date.now() - stat.mtimeMs >= TTL_MS) return undefined;
-    const parsed = JSON.parse(fs.readFileSync(file, "utf-8"));
-    // A cache written by an older projection has fields this build does not understand.
-    if (parsed?.version !== GTN_INDEX_VERSION) return undefined;
-    if (!Array.isArray(parsed.materials) || parsed.materials.length === 0) return undefined;
-    return parsed;
-  } catch {
-    return undefined;
-  }
-}
-
-/** @param {string} file @param {any} index */
-function writeCache(file, index) {
-  try {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    // Write beside the target and rename, so a crash mid-write cannot leave a half-written
-    // index that the next session would parse as a cache hit.
-    const tmp = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(index), "utf-8");
-    fs.renameSync(tmp, file);
-  } catch (err) {
-    // A cache we cannot write costs a rebuild next time, nothing more.
-    console.error("[gtn] index cache write failed:", err);
-  }
+/** Whether a memo entry may still be served. @param {{ at: number, stale: boolean }} entry */
+function memoUsable(entry) {
+  const age = Date.now() - entry.at;
+  return age < (entry.stale ? GTN_INDEX_STALE_RETRY_MS : GTN_INDEX_TTL_MS);
 }
 
 /**
- * The index, from memory, then disk, then GTN.
+ * Whether a freshly built index is complete enough to persist.
  *
- * A stale cache is preferred to a failed build: if GTN is unreachable the right answer is
- * yesterday's tutorials, not an error. Only a complete absence of both propagates.
+ * `buildGtnIndex` does not fail the whole build when one topic 503s -- losing one topic's
+ * tutorials beats losing the search -- but the result is then a hole, and writing it over a
+ * complete cache trades a transient GTN blip for a day of silently missing material. A partial
+ * build is used for this call and kept in memory under the stale retry window; the stored copy is
+ * left alone unless there is nothing stored, in which case partial beats empty.
+ * @param {any} index
+ */
+function isComplete(index) {
+  return (index?.failures?.length ?? 0) === 0;
+}
+
+/**
+ * The index: from memory, then the store, then GTN.
  *
- * @param {{ cacheFile: string, force?: boolean, signal?: AbortSignal,
- *           onProgress?: (done: number, total: number) => void }} opts
+ * @param {{
+ *   store: GtnIndexStore,
+ *   force?: boolean,
+ *   signal?: { aborted: boolean },
+ *   onProgress?: (done: number, total: number) => void,
+ *   fetchJson?: (url: string) => Promise<unknown>,
+ * }} opts
  */
 export async function loadGtnIndex(opts) {
-  const file = opts.cacheFile;
-  if (!opts.force && memo.has(file)) return memo.get(file);
+  const { store } = opts;
+  const key = store.key;
+
   if (!opts.force) {
-    const cached = readCache(file);
-    if (cached) {
-      memo.set(file, cached);
-      return cached;
+    const held = memo.get(key);
+    // Age-checked, unlike the first cut of this module, where `memo.has(key)` short-circuited the
+    // TTL entirely: a desktop session left open for a week never refreshed, because the TTL was
+    // only ever consulted on the store read that the memo skipped.
+    if (held && memoUsable(held)) return held.index;
+
+    const stored = store.read();
+    if (stored && usable(stored.index)) {
+      // A partial index gets the short window, not the full day. It is only ever stored when
+      // there was nothing better, so it is a placeholder: serving it for 24h would turn one
+      // 503 during the first build into a day of silently missing topics, which is the same
+      // trade the write-side guard refuses.
+      const complete = isComplete(stored.index);
+      if (stored.ageMs < (complete ? GTN_INDEX_TTL_MS : GTN_INDEX_STALE_RETRY_MS)) {
+        memo.set(key, { index: stored.index, at: Date.now() - stored.ageMs, stale: !complete });
+        return stored.index;
+      }
     }
   }
-  const running = inFlight.get(file);
-  if (running) return running;
+
+  const running = inFlight.get(key);
+  if (running) return awaitWith(running, opts.signal);
 
   const build = (async () => {
     try {
       const index = await buildGtnIndex({
-        fetchJson: async (/** @type {string} */ url) => {
-          const resp = await fetch(url, { signal: opts.signal });
-          if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${url}`);
-          return resp.json();
-        },
+        fetchJson: opts.fetchJson ?? defaultFetchJson,
         onProgress: opts.onProgress,
-        signal: opts.signal,
       });
-      memo.set(file, index);
-      writeCache(file, index);
+      const complete = isComplete(index);
+      // A partial build is real work and answers this call, but it is only persisted when there
+      // is nothing better already stored.
+      if (complete || !usable(store.read()?.index)) store.write(index);
+      memo.set(key, { index, at: Date.now(), stale: !complete });
       return index;
     } catch (error) {
-      // Expired but readable beats nothing at all.
-      const stale = (() => {
-        try {
-          const parsed = JSON.parse(fs.readFileSync(file, "utf-8"));
-          return parsed?.version === GTN_INDEX_VERSION && parsed.materials?.length
-            ? parsed
-            : undefined;
-        } catch {
-          return undefined;
-        }
-      })();
-      if (stale) {
-        memo.set(file, stale);
-        return stale;
+      const stored = store.read();
+      if (stored && usable(stored.index)) {
+        // Marked stale, so it is re-checked in minutes rather than held for the day a fresh
+        // index would have earned.
+        memo.set(key, { index: stored.index, at: Date.now(), stale: true });
+        return stored.index;
       }
       throw error;
     } finally {
-      inFlight.delete(file);
+      inFlight.delete(key);
     }
   })();
 
-  inFlight.set(file, build);
-  return build;
+  inFlight.set(key, build);
+  return awaitWith(build, opts.signal);
+}
+
+/**
+ * Wait for the shared build, but give up early if *this* caller is cancelled.
+ *
+ * The build deliberately does not take a caller's signal. One build serves every caller onto the
+ * same store, so handing it the first caller's AbortSignal let that caller cancel the others:
+ * Orbit passes the per-tool-call signal, two GTN tools can run at once, and the first call is the
+ * slow one a user is most likely to interrupt -- which took the second call down with it. A
+ * cancelled caller now stops waiting and the build runs on to populate the cache, which is the
+ * work someone was about to want anyway.
+ *
+ * @param {Promise<any>} build @param {{ aborted: boolean, addEventListener?: Function } | undefined} signal
+ */
+function awaitWith(build, signal) {
+  if (!signal) return build;
+  if (signal.aborted) return Promise.reject(abortError());
+  if (typeof signal.addEventListener !== "function") return build;
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortError());
+    signal.addEventListener("abort", onAbort, { once: true });
+    const done = () => signal.removeEventListener?.("abort", onAbort);
+    build.then(
+      (v) => {
+        done();
+        resolve(v);
+      },
+      (e) => {
+        done();
+        reject(e);
+      },
+    );
+  });
+}
+
+function abortError() {
+  const err = new Error("GTN index load aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+/** A stored payload this build can actually read. @param {any} index */
+export function usable(index) {
+  return index?.version === GTN_INDEX_VERSION && (index.materials?.length ?? 0) > 0;
+}
+
+/** @param {string} url */
+async function defaultFetchJson(url) {
+  const resp = await fetch(url);
+  if (!resp.ok) throw new Error(`HTTP ${resp.status} for ${url}`);
+  return resp.json();
 }
