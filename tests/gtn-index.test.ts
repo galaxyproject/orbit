@@ -650,3 +650,130 @@ describe("gtnFindTutorials prerequisite signals", () => {
     });
   });
 });
+
+// ── drafts ───────────────────────────────────────────────────────────────────────────────────
+
+/**
+ * GTN serves unfinished material alongside everything else, flagged `draft: true` -- 45 of 690
+ * materials on 2026-12-01. Several carry the title of the finished tutorial they duplicate, so on
+ * text alone they win: `introduction/dummy` is called "Upload data to Galaxy" and took rank 1 for
+ * that query against the live index, and `transcriptomics/rb-rnaseq` ("Reference-based RNAseq data
+ * analysis (long)") was the *only* hit for its. Reported by dSizovs reviewing #665.
+ */
+const draftTopic = {
+  title: "Introduction",
+  materials: [
+    {
+      id: "introduction/upload",
+      title: "Getting data into Galaxy",
+      type: "tutorial",
+      url: "/topics/introduction/tutorials/upload/tutorial.html",
+      objectives: ["Upload data to Galaxy"],
+      tags: ["upload"],
+      tools: [],
+      workflows: [],
+    },
+    {
+      // The exact-title match, and unfinished.
+      id: "introduction/dummy",
+      title: "Upload data to Galaxy",
+      type: "tutorial",
+      draft: true,
+      url: "/topics/introduction/tutorials/dummy/tutorial.html",
+      objectives: [],
+      tags: ["upload"],
+      tools: [],
+      workflows: [{ wfname: "dummy-wf", url: "/x/dummy.ga", wfid: "introduction-dummy" }],
+    },
+    {
+      // Nothing finished covers this, so the draft has to survive demotion.
+      id: "introduction/pangenomics",
+      title: "Bacterial pangenomics",
+      type: "tutorial",
+      draft: true,
+      url: "/topics/introduction/tutorials/pangenomics/tutorial.html",
+      objectives: [],
+      tags: [],
+      tools: [],
+      workflows: [],
+    },
+  ],
+};
+
+const draftIndex = {
+  version: 3,
+  built_at: "2026-12-01T00:00:00.000Z",
+  topics: [{ id: "introduction", title: "Introduction" }],
+  materials: gtnProjectTopic(draftTopic, "introduction")!,
+  failures: [],
+};
+
+describe("draft material", () => {
+  it("is projected with GTN's own flag, and published material is not", () => {
+    const byId = Object.fromEntries(draftIndex.materials.map((m: any) => [m.id, m]));
+    expect(byId["introduction/dummy"].draft).toBe(true);
+    expect(byId["introduction/upload"].draft).toBe(false);
+  });
+
+  it("loses to a finished tutorial even when its title is the query verbatim", () => {
+    const found = gtnFindTutorials(draftIndex, { query: "upload data to galaxy" });
+    expect(found.tutorials[0].id).toBe("introduction/upload");
+    expect(found.tutorials[1].id).toBe("introduction/dummy");
+    expect(found.tutorials[1].draft).toBe(true);
+  });
+
+  it("is still returned when it is the only thing that matches", () => {
+    // Filtering drafts outright would answer "bacterial pangenomics" with nothing at all, which
+    // is worse than an unfinished tutorial that says it is unfinished.
+    const found = gtnFindTutorials(draftIndex, { query: "bacterial pangenomics" });
+    expect(found.tutorials.map((t: any) => t.id)).toEqual(["introduction/pangenomics"]);
+    expect(found.top_hit_is_draft).toBe(true);
+    expect(found.hint).toMatch(/draft/i);
+  });
+
+  it("says nothing about drafts when the best match is finished", () => {
+    const found = gtnFindTutorials(draftIndex, { query: "upload data to galaxy" });
+    expect(found.top_hit_is_draft).toBeUndefined();
+    expect(found.tutorials[0].draft).toBeUndefined();
+  });
+
+  it("marks the workflow of an unfinished tutorial", () => {
+    const found = gtnFindWorkflows(draftIndex, { query: "upload data to galaxy" });
+    expect(found.workflows[0].draft).toBe(true);
+  });
+
+  it("marks a draft in a learning path", () => {
+    const path = gtnLearningPath(draftIndex, { id: "introduction/pangenomics" });
+    expect(path.status).toBe("ok");
+    if (path.status !== "ok") return;
+    expect(path.drafts_in_path).toEqual(["introduction/pangenomics"]);
+    expect(path.goal.draft).toBe(true);
+  });
+});
+
+// ── a partial index ──────────────────────────────────────────────────────────────────────────
+
+describe("an index built with a topic missing", () => {
+  const partial = { ...draftIndex, failures: [{ topic: "assembly", error: "HTTP 503" }] };
+
+  it("says so on a search, so a hole is not read as a clean miss", () => {
+    const found = gtnFindTutorials(partial, { query: "upload data to galaxy" });
+    expect(found.index_partial?.missing_topics).toEqual(["assembly"]);
+  });
+
+  it("says so even when nothing matched at all", () => {
+    const found = gtnFindTutorials(partial, { query: "chloroplast" });
+    expect(found.count).toBe(0);
+    expect(found.index_partial?.missing_topics).toEqual(["assembly"]);
+  });
+
+  it("says so on a workflow search, a tool lookup and a learning path", () => {
+    expect(gtnFindWorkflows(partial, { query: "upload" }).index_partial).toBeDefined();
+    expect(gtnTutorialsForTool(partial, { tool: "flye" }).index_partial).toBeDefined();
+    expect(gtnLearningPath(partial, { id: "introduction/dummy" }).index_partial).toBeDefined();
+  });
+
+  it("stays quiet when the index is whole", () => {
+    expect(gtnFindTutorials(draftIndex, { query: "upload" }).index_partial).toBeUndefined();
+  });
+});

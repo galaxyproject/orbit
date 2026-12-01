@@ -16,7 +16,23 @@ import { GTN_API, GTN_BASE } from "./gtn.js";
  * Bumped when the projection changes shape. A cache written by an older version is rebuilt
  * rather than read, so a stale entry cannot feed fields the search no longer understands.
  */
-export const GTN_INDEX_VERSION = 2;
+export const GTN_INDEX_VERSION = 3;
+
+/**
+ * How much of its score a draft keeps.
+ *
+ * GTN marks unfinished material with `draft: true` -- 45 of 690 materials on 2026-12-01 -- and
+ * the API serves it alongside everything else. Several drafts carry titles that beat the
+ * published tutorial they duplicate: `introduction/dummy` is called "Upload data to Galaxy",
+ * `transcriptomics/rb-rnaseq` is "Reference-based RNAseq data analysis (long)". Ranked on text
+ * alone they win, because the title is exactly the thing a user types.
+ *
+ * They are demoted rather than dropped: for some queries the only GTN material that exists is a
+ * draft ("bacterial comparative genomics" matches two drafts and nothing else), and an unfinished
+ * tutorial that says so beats no answer at all. The flag rides on every result so a caller can
+ * say which it is.
+ */
+const DRAFT_SCORE = 0.35;
 
 /** Query words that carry no signal; dropped before scoring so they cannot pad a match. */
 const STOPWORDS = new Set([
@@ -176,6 +192,9 @@ export function gtnProjectMaterial(material, topic) {
     topic_id: topic.id,
     topic: topic.title,
     type: material.type ?? null,
+    // GTN's own editorial flag for material that is not finished. Kept as a strict boolean: the
+    // API omits it on published material rather than writing `false`.
+    draft: material.draft === true,
     url: absolute(material.url),
     level: material.level ?? null,
     time_estimation: material.time_estimation ?? null,
@@ -342,6 +361,9 @@ function scoreMaterial(material, tokens, phrase, needed) {
   if (matched < needed) return 0;
   // A material whose title reads as the query itself is what the caller meant.
   if (phrase && String(material.title).toLowerCase().includes(phrase)) score += 10;
+  // Applied after the phrase bonus on purpose: a draft's exact-title match is precisely the case
+  // that needs demoting, since that is how `introduction/dummy` wins "upload data to Galaxy".
+  if (material.draft) score *= DRAFT_SCORE;
   return score;
 }
 
@@ -373,6 +395,27 @@ function rank(materials, tokens, phrase, floor) {
   const strict = pass(tokens.length);
   if (strict.length > 0 || tokens.length < 2) return { hits: strict, relaxed: false };
   return { hits: pass(Math.ceil(tokens.length / 2)), relaxed: true };
+}
+
+/**
+ * The "this answer has a hole in it" field, for a result built on a partial index.
+ *
+ * `buildGtnIndex` keeps going when a topic fails, which is right -- one 503 should not cost the
+ * whole search -- and records what it lost. Until now nothing read that record except one stderr
+ * line in the MCP server's `--build-index` path, so a search over an index missing all of
+ * `assembly` looked exactly like a search over a complete one. Every result carries it now, so
+ * "no tutorial matched" can be told apart from "that topic is missing today".
+ * @param {any} index
+ */
+function partialNote(index) {
+  const failures = index?.failures ?? [];
+  if (!failures.length) return {};
+  return {
+    index_partial: {
+      missing_topics: failures.map((/** @type {any} */ f) => f.topic),
+      note: "These GTN topics could not be read when the index was built, so their tutorials are absent from this result. Say so rather than reporting a clean miss.",
+    },
+  };
 }
 
 /** @param {any} index @param {{ topic?: string, tool?: string, server?: string }} filters */
@@ -439,6 +482,7 @@ export function gtnFindTutorials(index, opts = {}) {
     count: hits.length,
     ...(opts.query ? { query: opts.query } : {}),
     ...(relaxed ? { relaxed: true } : {}),
+    ...partialNote(index),
     returned: Math.min(hits.length, limit),
     tutorials: hits.slice(0, limit).map((m) => ({
       id: m.id,
@@ -448,6 +492,7 @@ export function gtnFindTutorials(index, opts = {}) {
       type: m.type,
       url: m.url,
       level: m.level,
+      ...(m.draft ? { draft: true } : {}),
       time_estimation: m.time_estimation,
       tags: m.tags,
       objectives: m.objectives.slice(0, 3),
@@ -466,12 +511,22 @@ export function gtnFindTutorials(index, opts = {}) {
     // lookup it will skip -- it just matched a tutorial, so as far as it knows the question is
     // answered. Putting the chain in the result it already has is what makes it unavoidable.
     ...(topStart ? { start_here: topStart } : {}),
+    // Said out loud rather than left to the per-result flag. When the best match is unfinished
+    // -- and for some queries every match is -- that is the first thing the answer has to carry.
+    ...(hits.length && hits[0].draft
+      ? {
+          top_hit_is_draft: true,
+          drafts_in_results: hits.slice(0, limit).filter((/** @type {any} */ m) => m.draft).length,
+        }
+      : {}),
     hint:
       hits.length === 0
         ? "No match. Try fewer or broader words, or call with no query and a topic to browse."
-        : topStart
-          ? "The top hit has prerequisites: start_here is where this user begins. gtn_learning_path gives the full ordered chain."
-          : "Use gtn_fetch with a tutorial URL to read it, or gtn_find_workflow to get its workflow.",
+        : hits[0].draft
+          ? "The top hit is a GTN draft: unfinished material, ranked below finished tutorials and only on top because nothing finished matched as well. Say so before recommending it."
+          : topStart
+            ? "The top hit has prerequisites: start_here is where this user begins. gtn_learning_path gives the full ordered chain."
+            : "Use gtn_fetch with a tutorial URL to read it, or gtn_find_workflow to get its workflow.",
   };
 }
 
@@ -515,6 +570,7 @@ export function gtnFindWorkflows(index, opts = {}) {
     count: rows.length,
     ...(opts.query ? { query: opts.query } : {}),
     ...(scored.relaxed ? { relaxed: true } : {}),
+    ...partialNote(index),
     returned: Math.min(rows.length, limit),
     workflows: rows.slice(0, limit).map(({ m, w }) => ({
       name: w.name,
@@ -523,6 +579,8 @@ export function gtnFindWorkflows(index, opts = {}) {
       tutorial_url: m.url,
       topic: m.topic,
       topic_id: m.topic_id,
+      // The workflow of an unfinished tutorial. Worth knowing before it is run on real data.
+      ...(m.draft ? { draft: true } : {}),
       ga_url: w.ga,
       trs_endpoint: w.trs,
       wfid: w.wfid,
@@ -617,6 +675,7 @@ export function gtnTutorialsForTool(index, opts) {
       tool: opts.tool,
       count: 0,
       tutorials: [],
+      ...partialNote(index),
       candidates: resolved.candidates.slice(0, 20),
       hint: resolved.candidates.length
         ? "That name matches several tools. Call again with one of `candidates`."
@@ -630,6 +689,7 @@ export function gtnTutorialsForTool(index, opts) {
   return {
     tool: resolved.match,
     tool_ids: [...resolved.entry.ids].sort(),
+    ...partialNote(index),
     count: materials.length,
     returned: Math.min(materials.length, limit),
     tutorials: materials.slice(0, limit).map((m) => ({
@@ -638,6 +698,7 @@ export function gtnTutorialsForTool(index, opts) {
       topic: m.topic,
       url: m.url,
       level: m.level,
+      ...(m.draft ? { draft: true } : {}),
       workflow_count: m.workflows.length,
     })),
     hint: "Use gtn_fetch with a tutorial URL to see how the tool is used in context.",
@@ -961,6 +1022,7 @@ function pathEntry(material, isRoot) {
     title: material.title,
     url: material.url,
     level: material.level,
+    ...(material.draft ? { draft: true } : {}),
     time_estimation: material.time_estimation,
     zenodo_link: material.zenodo_link,
     workflows: material.workflows.length,
@@ -1085,6 +1147,7 @@ export function gtnLearningPath(index, opts = {}) {
     if (!found.tutorials.length) {
       return {
         status: "not-found",
+        ...partialNote(index),
         query: opts.query,
         hint: "No tutorial matched. Try gtn_find_tutorial with fewer, more specific words, then pass the id you want.",
       };
@@ -1131,6 +1194,7 @@ export function gtnLearningPath(index, opts = {}) {
 
   return {
     status: "ok",
+    ...partialNote(index),
     ...(matchedFrom ? { matched_from_query: matchedFrom } : {}),
     ...(looseMatch ? { loose_match: true } : {}),
     // Named for what it is for. A field called `prerequisites` gets summarized away; the entry
@@ -1150,6 +1214,11 @@ export function gtnLearningPath(index, opts = {}) {
     caveats: goal.key_points ?? [],
     next_steps: nextSteps(index, goal.id),
     ...(unresolved.length ? { unresolved } : {}),
+    // A path is a recommendation to spend hours, so an unfinished step in it is named up front
+    // rather than left on the entry a caller may not read.
+    ...(path.some((/** @type {any} */ p) => p.draft)
+      ? { drafts_in_path: path.filter((/** @type {any} */ p) => p.draft).map((p) => p.id) }
+      : {}),
     hint: prerequisites.length
       ? "Do `path` in order; start_here is the entry point. Name the tools from the tutorial's own tools list rather than equivalents."
       : "No GTN prerequisites: this tutorial is an entry point.",

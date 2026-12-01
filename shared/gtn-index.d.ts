@@ -18,6 +18,8 @@ export interface GtnMaterial {
   topic_id: string;
   topic: string | null;
   type: string | null;
+  /** GTN's own flag for unfinished material. Demoted in ranking, never dropped. */
+  draft: boolean;
   url: string;
   level: string | null;
   time_estimation: string | null;
@@ -49,6 +51,7 @@ export interface GtnPathEntry {
   title: string;
   url: string;
   level: string | null;
+  draft?: true;
   time_estimation: string | null;
   zenodo_link: string | null;
   workflows: number;
@@ -66,6 +69,9 @@ export type GtnLearningPathResult =
       path: GtnPathEntry[];
       prerequisite_count: number;
       also_assumed: string[];
+      index_partial?: GtnPartialNote["index_partial"];
+      /** Ids of any unfinished tutorials the path routes through. */
+      drafts_in_path?: string[];
       total_time: string | null;
       total_time_partial?: true;
       caveats: string[];
@@ -75,6 +81,7 @@ export type GtnLearningPathResult =
     }
   | {
       status: "not-found";
+      index_partial?: GtnPartialNote["index_partial"];
       id?: string;
       query?: string;
       candidates?: string[];
@@ -116,6 +123,7 @@ export interface GtnTutorialHit {
   type: string | null;
   url: string;
   level: string | null;
+  draft?: true;
   time_estimation: string | null;
   tags: string[];
   objectives: string[];
@@ -132,6 +140,7 @@ export interface GtnWorkflowHit {
   tutorial_url: string;
   topic: string | null;
   topic_id: string;
+  draft?: true;
   ga_url: string;
   trs_endpoint: string | null;
   wfid: string | null;
@@ -139,6 +148,11 @@ export interface GtnWorkflowHit {
   license: string | null;
   tools: string[];
   servers: string[];
+}
+
+/** Present when the index was built with one or more topics missing. */
+export interface GtnPartialNote {
+  index_partial?: { missing_topics: string[]; note: string };
 }
 
 export function gtnTokens(text: string): string[];
@@ -165,8 +179,12 @@ export function gtnFindTutorials(
   relaxed?: true;
   returned: number;
   tutorials: GtnTutorialHit[];
+  index_partial?: GtnPartialNote["index_partial"];
   /** The top hit's entry point, when the top hit declares prerequisites. */
   start_here?: GtnPathEntry & { why: string; total_time: string | null; steps_to_goal: number };
+  /** Set when the best match is unfinished GTN material. */
+  top_hit_is_draft?: true;
+  drafts_in_results?: number;
   hint: string;
 };
 
@@ -179,6 +197,7 @@ export function gtnFindWorkflows(
   relaxed?: true;
   returned: number;
   workflows: GtnWorkflowHit[];
+  index_partial?: GtnPartialNote["index_partial"];
   hint: string;
 };
 
@@ -230,6 +249,7 @@ export function gtnTutorialsForTool(
 ): {
   tool: string | undefined;
   tool_ids?: string[];
+  index_partial?: GtnPartialNote["index_partial"];
   count: number;
   returned?: number;
   tutorials: {
@@ -238,6 +258,7 @@ export function gtnTutorialsForTool(
     topic: string | null;
     url: string;
     level: string | null;
+    draft?: true;
     workflow_count: number;
   }[];
   candidates?: string[];
