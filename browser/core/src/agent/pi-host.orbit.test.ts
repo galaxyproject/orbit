@@ -523,10 +523,13 @@ describe("Orbit on pi-host", () => {
       // (session_start, session_tree, session_shutdown, turn_start, tool_result). The Galaxy
       // status line keeps its own tool_execution_end beside the one index.ts still has.
       on: 71 + 7 + 1 + 2 + 3 + 1 + 5 + 1,
-      // Orbit's own tools; the Galaxy family (the browser entry's 45 operations, list_jobs and
-      // get_job_logs among them as Orbit's own, and the shell's three extras); galaxy_read_output
-      // beside it; and the probe. mcp_read_output is MCP-only.
-      tools: 15 + 48 + 1 + 1,
+      // Orbit's own tools; the six GTN index tools (gtn_find_tutorial, gtn_find_workflow,
+      // gtn_get_workflow, gtn_tutorials_for_tool, gtn_servers_for_tool, gtn_learning_path --
+      // gtn_search and gtn_fetch are counted in the 15, being older than the index); the Galaxy
+      // family (the browser entry's 45 operations, list_jobs and get_job_logs among them as
+      // Orbit's own, and the shell's three extras); galaxy_read_output beside it; and the probe.
+      // mcp_read_output is MCP-only.
+      tools: 15 + 6 + 48 + 1 + 1,
       // The real /reconcile, in the stub's place.
       commands: 21,
     });

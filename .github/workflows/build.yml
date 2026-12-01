@@ -55,6 +55,12 @@ jobs:
       - name: Check vendored skills
         run: npm run check:skills
 
+      # packages/gtn-mcp publishes its own copy of the GTN core from shared/, so
+      # the tarball is self-contained. Catches a shared/ edit that wasn't
+      # re-synced, and a new import that would not survive the copy. Offline.
+      - name: Check vendored gtn-mcp core
+        run: npm run check:gtn-mcp-vendor
+
       # Validates every lesson against the schema and refuses a corpus change
       # that did not rebuild lessons/snapshot.json. Offline.
       - name: Check lessons corpus
