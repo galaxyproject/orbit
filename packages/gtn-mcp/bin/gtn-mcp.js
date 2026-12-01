@@ -114,6 +114,12 @@ rl.on("close", () => {
   // still start more of its own, so this settles repeatedly rather than once.
   void (async () => {
     while (pending.size) await Promise.allSettled([...pending]);
+    // stdout is a pipe, so a write is not on the wire when `write` returns, and `process.exit`
+    // discards whatever is still buffered -- which drops exactly the last reply this drain
+    // exists to deliver. Rare enough to pass most runs and fail under load.
+    if (process.stdout.writableLength > 0) {
+      await new Promise((resolve) => process.stdout.once("drain", resolve));
+    }
     process.exit(process.exitCode ?? 0);
   })();
 });

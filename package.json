@@ -1,6 +1,6 @@
 {
   "name": "@galaxyproject/orbit",
-  "version": "0.9.0",
+  "version": "0.9.1",
   "type": "module",
   "description": "AI co-scientist for Galaxy bioinformatics, built on Pi.dev",
   "keywords": [
@@ -37,9 +37,9 @@
   },
   "dependencies": {
     "@anthropic-ai/sandbox-runtime": "^0.0.78",
-    "@earendil-works/pi-coding-agent": "^1.4.0",
-    "@earendil-works/pi-tui": "^1.4.0",
-    "@galaxyproject/galaxy-ops": "^0.3.1",
+    "@earendil-works/pi-coding-agent": "^1.7.0",
+    "@earendil-works/pi-tui": "^1.7.0",
+    "@galaxyproject/galaxy-ops": "^0.5.0",
     "@sinclair/typebox": "^0.34.49",
     "better-sqlite3": "^12.9.0",
     "chokidar": "^5.0.0",
@@ -83,7 +83,7 @@
     ]
   },
   "devDependencies": {
-    "@earendil-works/pi-ai": "^1.4.0",
+    "@earendil-works/pi-ai": "^1.7.0",
     "@eslint/js": "^10.0.1",
     "@types/better-sqlite3": "^7.6.13",
     "dompurify": "^3.4.1",
