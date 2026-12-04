@@ -76,13 +76,23 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
 
 const ENCODED_ID = /^[0-9a-f]+$/;
 
-/** A head marker naming an earlier entry of the document, by its position. */
-const startsEarlier = (head: unknown, at: number) =>
+/**
+ * A head marker naming this entry or an earlier one of the document, by its position. Builds
+ * before the head-on-system-entry fix wrote a compaction's own position where they meant "self".
+ */
+const startsAtOrBefore = (head: unknown, at: number) =>
   isObject(head) &&
   typeof head.entry === "number" &&
   Number.isInteger(head.entry) &&
   head.entry >= 0 &&
-  head.entry < at;
+  head.entry <= at;
+
+/**
+ * Where the context of the saved entry at position `at` starts: at itself, or at an earlier entry
+ * by its position. An entry naming its own position is "self", as older builds wrote it.
+ */
+export const startOf = (head: "self" | { entry: number }, at: number): "self" | number =>
+  head === "self" || head.entry === at ? "self" : head.entry;
 
 /** Is this a document we understand? Another schema is not ours to interpret. */
 export function isSessionDocument(value: unknown): value is SessionDocument {
@@ -102,7 +112,7 @@ export function isSessionDocument(value: unknown): value is SessionDocument {
         typeof e.kind === "string" &&
         (e.model === undefined || Array.isArray(e.model)) &&
         // A head marker starts the context at itself or at an earlier entry of this document.
-        (e.head === undefined || e.head === "self" || startsEarlier(e.head, i)),
+        (e.head === undefined || e.head === "self" || startsAtOrBefore(e.head, i)),
     )
   );
 }
