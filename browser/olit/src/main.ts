@@ -103,7 +103,8 @@ async function main() {
   const containerId = scriptUrl.searchParams.get("container") || "app";
   const container = document.getElementById(containerId)!;
 
-  if (isDev()) {
+  // Spelled out so a build drops the seeding and the XML parser it loads.
+  if (import.meta.env.DEV && isDev()) {
     await seedDevIncoming(container);
   }
 
