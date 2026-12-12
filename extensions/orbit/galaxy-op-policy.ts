@@ -16,8 +16,35 @@ import { sectionsHeaded } from "../../shared/markdown-sections.js";
 import { pageContentHash } from "../../shared/page-content-hash.js";
 import { installedCapabilityProfile } from "../../shared/capability-profile-installed.js";
 import { ELISION_MARKER } from "../../shared/record-excerpt.js";
+import { utf8ByteLength } from "../../shared/truncate-middle.js";
 import { galaxyGet, getGalaxyConfig } from "./galaxy-api";
+import { galaxyOutputStore } from "./galaxy-output-store";
 import { malformedIdsRefusal, pageBody } from "./galaxy-page-ops";
+import {
+  extractDatasetRefs,
+  formatPreflightAdvisories,
+  formatPreflightRefusal,
+  hasStaticKeyOrShapeError,
+  preflightToolRun,
+  type DataTableLookupResult,
+  type PreflightResult,
+} from "./galaxy-preflight";
+import {
+  cacheRawToolSchema,
+  captureSchemaCacheFence,
+  fetchCachedDataTable,
+  fetchCachedDatatypeGraph,
+  fetchCachedToolSchema,
+  fetchInputDatasetFacts,
+  resetGalaxySchemaCaches,
+} from "./galaxy-schema-cache";
+import {
+  formatCompactSchemaProjection,
+  matchesSchemaKey,
+  normalizeToolInputs,
+  projectToolSchema,
+  type ProjectedToolSchema,
+} from "./galaxy-schema-projector";
 import type { RecordStore } from "./record-store";
 import {
   installedRecordStore,
@@ -172,6 +199,298 @@ export async function unreadInputs(
     `(\`name_0|\`, \`name_1|\`), a conditional or section member is \`name|member\`, and a ` +
     `parameter that takes several datasets takes them under its own key as {"values": [...]}.`
   );
+}
+
+// ── run_tool preflight & tool schema compaction ──────────────────────────────────────────────────
+
+const TOOL_DETAILS_COMPACT_BYTES = 12_000;
+// Hard ceiling on the entire compacted `get_tool_details` `env.data` object so the outer
+// envelope stays well below `GALAXY_SPILL_BYTES` (20 KiB) and never hides `full_schema_output_id`.
+const TOOL_DETAILS_COMPACT_MAX_BYTES = 16_000;
+const TOOL_DESCRIPTION_MAX_BYTES = 512;
+
+function capStringUtf8(text: string, maxBytes: number): string {
+  if (utf8ByteLength(text) <= maxBytes) return text;
+  const enc = new TextEncoder();
+  const buf = enc.encode(text);
+  let end = Math.max(0, maxBytes - 3);
+  while (end > 0 && (buf[end] & 0xc0) === 0x80) end--;
+  return `${new TextDecoder("utf-8", { ignoreBOM: true }).decode(buf.subarray(0, end))}...`;
+}
+
+function sliceArrayToBudget<T>(
+  items: readonly T[],
+  maxBytes: number,
+): { kept: T[]; omitted: number } {
+  const kept: T[] = [];
+  let bytes = 2; // "[]"
+  for (const item of items) {
+    const size = utf8ByteLength(JSON.stringify(item)) + (kept.length > 0 ? 1 : 0);
+    if (bytes + size > maxBytes) break;
+    kept.push(item);
+    bytes += size;
+  }
+  return { kept, omitted: items.length - kept.length };
+}
+
+function buildBoundedCompactToolDetails(
+  raw: Row,
+  projected: ProjectedToolSchema,
+  outputId: string,
+): Row {
+  const description =
+    typeof raw.description === "string"
+      ? capStringUtf8(raw.description, TOOL_DESCRIPTION_MAX_BYTES)
+      : undefined;
+  const pointerHint = `Use galaxy_read_output({ outputId: ${JSON.stringify(outputId)}, pointer: "/inputs" }) to inspect the raw schema.`;
+
+  // Cap auxiliary arrays so a tool with dozens of conditionals/repeats cannot push the compacted
+  // envelope past the 20 KiB spill threshold.
+  const condSlice = sliceArrayToBudget(projected.conditionals, 2_500);
+  const repSlice = sliceArrayToBudget(projected.repeats, 1_000);
+  const ptrSlice = sliceArrayToBudget(projected.truncatedChoicesPointers, 1_500);
+
+  const assemble = (
+    projMaxBytes: number,
+    includeAux: boolean,
+  ): { data: Row; serializedBytes: number } => {
+    const compact = formatCompactSchemaProjection(projected, { outputId, maxBytes: projMaxBytes });
+    const data: Row = {
+      id: projected.toolId || raw.id,
+      name: projected.name ?? raw.name,
+      version: projected.toolVersion || raw.version,
+      ...(description !== undefined ? { description } : {}),
+      projected_schema: compact.text,
+      overflowed: compact.overflowed,
+      omitted_param_count: compact.omittedParamCount,
+      conditionals: includeAux ? condSlice.kept : [],
+      ...(includeAux && condSlice.omitted > 0
+        ? { conditionals_omitted: condSlice.omitted }
+        : !includeAux && projected.conditionals.length > 0
+          ? { conditionals_omitted: projected.conditionals.length }
+          : {}),
+      repeats: includeAux ? repSlice.kept : [],
+      ...(includeAux && repSlice.omitted > 0
+        ? { repeats_omitted: repSlice.omitted }
+        : !includeAux && projected.repeats.length > 0
+          ? { repeats_omitted: projected.repeats.length }
+          : {}),
+      truncated_choices_pointers: includeAux ? ptrSlice.kept : [],
+      ...(includeAux && ptrSlice.omitted > 0
+        ? { truncated_choices_pointers_omitted: ptrSlice.omitted }
+        : !includeAux && projected.truncatedChoicesPointers.length > 0
+          ? { truncated_choices_pointers_omitted: projected.truncatedChoicesPointers.length }
+          : {}),
+      full_schema_output_id: outputId,
+      full_schema_pointer_hint: pointerHint,
+    };
+    return { data, serializedBytes: utf8ByteLength(JSON.stringify(data)) };
+  };
+
+  let projBudget = 9_000;
+  let attempt = assemble(projBudget, true);
+  while (attempt.serializedBytes > TOOL_DETAILS_COMPACT_MAX_BYTES && projBudget > 512) {
+    const overshoot = attempt.serializedBytes - TOOL_DETAILS_COMPACT_MAX_BYTES;
+    projBudget = Math.max(512, projBudget - Math.max(overshoot + 256, 512));
+    attempt = assemble(projBudget, true);
+  }
+  if (attempt.serializedBytes > TOOL_DETAILS_COMPACT_MAX_BYTES) {
+    attempt = assemble(Math.min(projBudget, 4_000), false);
+  }
+  return attempt.data;
+}
+
+/**
+ * Passing preflight advisories (warnings + skipped checks) keyed by the exact `args` object
+ * shared between `run_tool.check` and `run_tool.around`.
+ */
+const runToolPreflight = new WeakMap<GalaxyOpArgs, PreflightResult>();
+
+async function preflightRunTool(
+  args: GalaxyOpArgs,
+  { signal }: { signal: AbortSignal },
+): Promise<string | undefined> {
+  const { tool_id: rawToolId, tool_version: version, inputs: rawInputs } = args;
+  if (!isRow(rawInputs) || typeof rawToolId !== "string" || !rawToolId) return undefined;
+  const toolId = rawToolId;
+  const inputs = rawInputs;
+  const pinned = typeof version === "string" && version ? version : undefined;
+  const initialCreds = getGalaxyConfig();
+
+  const credsChanged = (): boolean => {
+    if (!initialCreds) return false;
+    const current = getGalaxyConfig();
+    return (
+      current === null || current.url !== initialCreds.url || current.apiKey !== initialCreds.apiKey
+    );
+  };
+
+  const recordSchemaSkip = (reason: string): undefined => {
+    runToolPreflight.set(args, {
+      ok: true,
+      errors: [],
+      warnings: [],
+      checksSkipped: [{ check: "schema", reason }],
+    });
+    return undefined;
+  };
+
+  async function evaluate(bypassCache: boolean): Promise<{
+    result: PreflightResult | null;
+    usedCacheForError: boolean;
+    schemaSkippedReason?: string;
+  }> {
+    const schemaRes = await fetchCachedToolSchema(toolId, pinned, { signal, bypassCache });
+    if (credsChanged()) {
+      return {
+        result: null,
+        usedCacheForError: false,
+        schemaSkippedReason: "Galaxy server or credentials changed during preflight",
+      };
+    }
+    if (!schemaRes.entry) {
+      return {
+        result: null,
+        usedCacheForError: false,
+        schemaSkippedReason: schemaRes.skippedReason ?? "Tool schema unavailable",
+      };
+    }
+    const schema = schemaRes.entry.projected;
+
+    // Check flat/nested conflicts and key/branch validity before fetching dataset/table metadata.
+    const normalized = normalizeToolInputs(inputs, schema);
+    if (hasStaticKeyOrShapeError(schema, normalized)) {
+      const earlyResult = preflightToolRun({ schema, inputs, datasets: new Map() });
+      if (!earlyResult.ok) {
+        const usedCacheForError = schemaRes.fromCache;
+        return {
+          result: usedCacheForError
+            ? { ...earlyResult, usedCachedRefusalSource: true }
+            : earlyResult,
+          usedCacheForError,
+        };
+      }
+    }
+
+    const refs = extractDatasetRefs(normalized.flat);
+    let needsDatatypes = false;
+    const neededTables = new Set<string>();
+
+    for (const [key, value] of Object.entries(normalized.flat)) {
+      const match = matchesSchemaKey(schema, key, normalized.flat);
+      if (!match.matched || match.inactiveBranchHint !== undefined) continue;
+      for (const p of match.params) {
+        if (p.accepts && p.accepts.length > 0 && !p.accepts.includes("data")) {
+          if (refs.some((r) => r.key === key)) needsDatatypes = true;
+        }
+        if (p.dataTable) {
+          const hasConcreteString =
+            (typeof value === "string" && value.trim() !== "") ||
+            (Array.isArray(value) && value.some((v) => typeof v === "string" && v.trim() !== ""));
+          if (hasConcreteString) neededTables.add(p.dataTable);
+        }
+      }
+    }
+
+    const [datasetRes, datatypeRes, tableEntries] = await Promise.all([
+      refs.length > 0
+        ? fetchInputDatasetFacts(refs, signal)
+        : Promise.resolve({ datasets: new Map(), skipped: [] }),
+      needsDatatypes
+        ? fetchCachedDatatypeGraph({ signal, bypassCache })
+        : Promise.resolve({ graph: null, fromCache: false }),
+      Promise.all(
+        [...neededTables].map(
+          async (name) =>
+            [name, await fetchCachedDataTable(name, { signal, bypassCache })] as const,
+        ),
+      ),
+    ]);
+
+    if (credsChanged()) {
+      return {
+        result: null,
+        usedCacheForError: false,
+        schemaSkippedReason: "Galaxy server or credentials changed during preflight",
+      };
+    }
+
+    const dataTables = new Map<string, DataTableLookupResult>();
+    const tableFromCache = new Map<string, boolean>();
+    for (const [name, fetched] of tableEntries) {
+      dataTables.set(name, fetched.result);
+      tableFromCache.set(name, fetched.fromCache);
+    }
+
+    const result = preflightToolRun({
+      schema,
+      inputs,
+      datasets: datasetRes.datasets,
+      datatypes: datatypeRes.graph,
+      dataTables,
+      skippedChecks: datasetRes.skipped,
+    });
+
+    const usedCacheForError =
+      !result.ok &&
+      result.errors.some((e) => {
+        if (
+          e.code === "unknown_key" ||
+          e.code === "inactive_branch_key" ||
+          e.code === "conflicting_input_shape" ||
+          e.code === "collection_shape_mismatch"
+        ) {
+          return schemaRes.fromCache;
+        }
+        if (e.code === "datatype_mismatch") {
+          return schemaRes.fromCache || datatypeRes.fromCache;
+        }
+        if (e.code === "reference_index_missing") {
+          const match = matchesSchemaKey(schema, e.key, normalized.flat);
+          const cachedTable = match.params.some(
+            (p) => p.dataTable !== undefined && tableFromCache.get(p.dataTable) === true,
+          );
+          return schemaRes.fromCache || cachedTable;
+        }
+        return false;
+      });
+
+    return {
+      result: usedCacheForError ? { ...result, usedCachedRefusalSource: true } : result,
+      usedCacheForError,
+    };
+  }
+
+  let outcome = await evaluate(false);
+  // Never emit a refusal backed by a cached schema, datatype graph, or data table without one
+  // cache-bypassing refetch first.
+  if (outcome.result && !outcome.result.ok && outcome.usedCacheForError) {
+    outcome = await evaluate(true);
+  }
+  if (!outcome.result) {
+    return recordSchemaSkip(outcome.schemaSkippedReason ?? "Tool schema unavailable");
+  }
+  if (!outcome.result.ok) {
+    return formatPreflightRefusal(toolId, outcome.result);
+  }
+  if (outcome.result.warnings.length > 0 || outcome.result.checksSkipped.length > 0) {
+    runToolPreflight.set(args, outcome.result);
+  }
+  return undefined;
+}
+
+function attachRunToolAdvisories<T>(env: T, args: GalaxyOpArgs): T {
+  const preflight = runToolPreflight.get(args);
+  if (!preflight) return env;
+  const advisories = formatPreflightAdvisories(preflight);
+  if (!advisories || !isRow(env) || env.success === false) return env;
+  const extra: Row = {};
+  if (preflight.warnings.length > 0) extra.preflight_warnings = preflight.warnings;
+  if (preflight.checksSkipped.length > 0) extra.preflight_skipped = preflight.checksSkipped;
+  const nextMessage =
+    typeof env.message === "string" && env.message ? `${env.message}\n${advisories}` : advisories;
+  const nextData = isRow(env.data) ? { ...env.data, ...extra } : env.data;
+  return { ...env, ...extra, message: nextMessage, data: nextData } as T;
 }
 
 // ── pages: what the model was shown, and section edits against the page as it is now ────────────
@@ -442,7 +761,72 @@ async function withRunBlocks<T>(
  * the backstop for anything they do not cover.
  */
 export const GALAXY_OP_POLICY: Record<string, GalaxyOpPolicy> = {
-  run_tool: { check: unreadInputs },
+  run_tool: {
+    check: preflightRunTool,
+    around: async (call, args) => attachRunToolAdvisories(await call(), args),
+  },
+  get_tool_details: {
+    around: async (call, args) => {
+      const fence = captureSchemaCacheFence();
+      const env = await call();
+      if (
+        args.io_details !== true ||
+        !isRow(env) ||
+        env.success !== true ||
+        !isRow(env.data) ||
+        typeof args.tool_id !== "string" ||
+        !args.tool_id
+      ) {
+        return env;
+      }
+      const version =
+        typeof args.tool_version === "string" && args.tool_version ? args.tool_version : undefined;
+      const cached = cacheRawToolSchema(args.tool_id, version, env.data, fence);
+      const rawJson = JSON.stringify(env.data);
+      if (utf8ByteLength(rawJson) <= TOOL_DETAILS_COMPACT_BYTES) {
+        return env;
+      }
+      const outputId = galaxyOutputStore().put(rawJson, "get_tool_details");
+      const projected = cached?.projected ?? projectToolSchema(env.data);
+      const compactedData = buildBoundedCompactToolDetails(env.data, projected, outputId);
+      return { ...env, data: compactedData } as typeof env;
+    },
+  },
+  get_tool_input_template: {
+    around: async (call, args, { signal }) => {
+      const env = await call();
+      if (
+        !isRow(env) ||
+        env.success !== true ||
+        !isRow(env.data) ||
+        typeof args.tool_id !== "string" ||
+        !args.tool_id
+      ) {
+        return env;
+      }
+      const { entry } = await fetchCachedToolSchema(args.tool_id, undefined, { signal });
+      if (!entry || entry.projected.conditionals.length === 0) return env;
+      const outputId = galaxyOutputStore().put(
+        JSON.stringify(entry.raw),
+        "get_tool_input_template",
+      );
+      const condSlice = sliceArrayToBudget(entry.projected.conditionals, 2_500);
+      return {
+        ...env,
+        data: {
+          ...env.data,
+          conditional_branches: condSlice.kept,
+          ...(condSlice.omitted > 0
+            ? {
+                conditional_branches_omitted: condSlice.omitted,
+                conditional_branches_pointer_hint: `Use galaxy_read_output({ outputId: ${JSON.stringify(outputId)}, pointer: "/inputs" }) to inspect all ${entry.projected.conditionals.length} conditional branches.`,
+              }
+            : {}),
+          full_schema_output_id: outputId,
+        },
+      } as typeof env;
+    },
+  },
   create_page: {
     check: async (args) => {
       const unaccepted = unrenderable("content", args.content);
@@ -516,5 +900,6 @@ export const GALAXY_OP_POLICY: Record<string, GalaxyOpPolicy> = {
 export function registerGalaxyOpPolicy(pi: ExtensionAPI): void {
   pi.on("session_start", () => {
     resetShownPages();
+    resetGalaxySchemaCaches();
   });
 }
