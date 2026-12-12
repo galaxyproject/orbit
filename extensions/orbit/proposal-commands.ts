@@ -22,6 +22,12 @@ import { randomBytes } from "crypto";
 import * as path from "path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "@sinclair/typebox";
+import {
+  PROPOSAL_CARD_KIND,
+  type ProposalCardDetails,
+  type ProposalStatusUpdate,
+} from "../../shared/proposal-card-contract.js";
+import { OrbitWidgetKey, encodeJsonWidget } from "../../shared/orbit-shell-contract.js";
 import { appendActivityEvent } from "./activity";
 import { getGalaxyConfig } from "./galaxy-api";
 import {
@@ -58,6 +64,7 @@ import {
   pendingProposals,
   renderProposalTable,
   revokeProposal,
+  targetId,
   templateShape,
   validateProposal,
   type Drift,
@@ -95,6 +102,8 @@ export interface ProposalDeps {
   /** ISO timestamp. */
   now: () => string;
   random: (n: number) => Uint8Array;
+  /** Optional observer notified when proposal status transitions (e.g., drift revocation). */
+  onStatusChange?: (update: ProposalStatusUpdate) => void;
 }
 
 export const defaultDeps: ProposalDeps = {
@@ -152,6 +161,16 @@ function cannotWrite(session: SessionRegistry | null): string | null {
  * backs. Runs on every notebook change and before every command, so an edit
  * can't outlive the next look at the notebook.
  */
+let activeProposalStatusSink: ((update: ProposalStatusUpdate) => void) | null = null;
+
+function emitProposalStatus(deps: ProposalDeps, update: ProposalStatusUpdate): void {
+  if (deps.onStatusChange) {
+    deps.onStatusChange(update);
+  } else {
+    activeProposalStatusSink?.(update);
+  }
+}
+
 export function checkProposalDrift(deps: ProposalDeps, content: string): Drift[] {
   const session = deps.registry();
   if (!session) return [];
@@ -179,6 +198,11 @@ export function checkProposalDrift(deps: ProposalDeps, content: string): Drift[]
       attempt_id: d.attemptId,
       reason: d.reason,
       ...(written.has(d.attemptId) ? {} : { recorded: "in memory; registry not writable" }),
+    });
+    emitProposalStatus(deps, {
+      proposalId: d.proposalId,
+      status: "revoked",
+      attemptId: d.attemptId,
     });
   }
   if (fresh.length > 0 && nb)
@@ -235,6 +259,8 @@ export type ProposeResult =
       ok: true;
       proposal: Proposal;
       table: string;
+      /** Resolved server version of the target at proposal time. */
+      resolvedVersion: string;
       /** Slots given a collection that the run maps over, one job per element. */
       mappedOver: string[];
       /** Inputs whose format couldn't be checked, and why. */
@@ -393,6 +419,7 @@ export async function propose(
     ok: true,
     proposal,
     table: renderProposalTable(proposal, { resolvedVersion: snapshot.version, shape }),
+    resolvedVersion: snapshot.version,
     mappedOver: mappedOverSlots(proposal, shape),
     formatsUnchecked: formats.unchecked,
   };
@@ -402,11 +429,55 @@ export async function propose(
 // /approve, /revoke, /pending
 // ─────────────────────────────────────────────────────────────────────────────
 
+function buildProposalCardDetails(
+  proposal: Proposal,
+  opts: {
+    resolvedVersion: string;
+    mappedOver: string[];
+    formatsUnchecked: string[];
+    status: ProposalCardDetails["status"];
+    specRevision?: string;
+  },
+): ProposalCardDetails {
+  const mappedSet = new Set(opts.mappedOver);
+  return {
+    kind: PROPOSAL_CARD_KIND,
+    proposalId: proposal.proposalId,
+    contentDigest: sha256Hex(canonicalJson(proposal)),
+    stepAnchor: proposal.stepAnchor,
+    ...(proposal.label ? { label: proposal.label } : {}),
+    target: {
+      kind: proposal.target.kind,
+      id: targetId(proposal.target) ?? "unknown",
+      version: proposal.target.version,
+      resolvedVersion: opts.resolvedVersion,
+    },
+    historyId: proposal.historyId,
+    inputs: proposal.inputs.map((inp) => ({
+      slot: inp.slot,
+      src: inp.src,
+      id: inp.id,
+      ...(mappedSet.has(inp.slot) ? { mappedOver: true } : {}),
+    })),
+    overrides: proposal.overrides.map((ov) => ({
+      param: ov.param,
+      value: canonicalJson(ov.value),
+      rationale: ov.rationale,
+    })),
+    predicate: describePredicate(proposal.predicate),
+    ...(opts.formatsUnchecked.length > 0 ? { formatsUnchecked: [...opts.formatsUnchecked] } : {}),
+    status: opts.status,
+    ...(opts.specRevision ? { specRevision: opts.specRevision } : {}),
+  };
+}
+
 export interface CommandReply {
   level: "info" | "warning" | "error";
   message: string;
   /** Set by /approve when it recorded a new live approval: the proposal to submit now. */
   approved?: string;
+  /** Live proposal-card status update for rendered shell cards. */
+  statusUpdate?: ProposalStatusUpdate;
 }
 
 const PROPOSAL_ARG = /^\s*(\S+)\s*$/;
@@ -556,8 +627,27 @@ export async function approveCommand(
   if (!result.ok) {
     return { level: "warning", message: `Not approved:\n- ${result.problems.join("\n- ")}` };
   }
+  const cardDetails = buildProposalCardDetails(proposal, {
+    resolvedVersion: result.spec.target.version,
+    mappedOver: mappedOverSlots(proposal, shape),
+    formatsUnchecked,
+    status: "approved",
+    specRevision: result.specRevision,
+  });
+  const approvedStatusUpdate: ProposalStatusUpdate = {
+    proposalId: id,
+    status: "approved",
+    specRevision: result.specRevision,
+    attemptId: result.attemptId,
+    contentDigest: cardDetails.contentDigest,
+    details: cardDetails,
+  };
   if (result.unchanged) {
-    return { level: "info", message: `${id} is already approved (attempt ${result.attemptId}).` };
+    return {
+      level: "info",
+      statusUpdate: approvedStatusUpdate,
+      message: `${id} is already approved (attempt ${result.attemptId}).`,
+    };
   }
 
   activity(deps, "proposal.approved", "user", {
@@ -592,6 +682,7 @@ export async function approveCommand(
   return {
     level: "info",
     approved: id,
+    statusUpdate: approvedStatusUpdate,
     message:
       `Approved ${id} (attempt ${result.attemptId}, spec_revision ${result.specRevision.slice(0, 12)}).\n\n` +
       renderProposalTable(proposal, {
@@ -628,7 +719,14 @@ export async function revokeCommand(deps: ProposalDeps, args: string): Promise<C
     return { level: "warning", message: `Can't revoke: ${(err as Error).message}.` };
   }
   if (revoked.length === 0) {
-    return { level: "info", message: `${id} has no live approval to revoke.` };
+    return {
+      level: "info",
+      statusUpdate: {
+        proposalId: id,
+        status: "revoked",
+      },
+      message: `${id} has no live approval to revoke.`,
+    };
   }
   for (const attemptId of revoked) {
     activity(deps, "proposal.revoked", "user", {
@@ -641,6 +739,10 @@ export async function revokeCommand(deps: ProposalDeps, args: string): Promise<C
   if (nb) void clearEchoes(nb, [id]);
   return {
     level: "info",
+    statusUpdate: {
+      proposalId: id,
+      status: "revoked",
+    },
     message: `Revoked the approval of ${id}. /approve it again to re-approve.`,
   };
 }
@@ -749,15 +851,42 @@ function toolText(text: string, details: Record<string, unknown>) {
   return { content: [{ type: "text" as const, text }], details };
 }
 
+let unsubscribeProposalDrift: (() => void) | null = null;
+
 export function registerProposalCommands(pi: ExtensionAPI, deps: ProposalDeps = defaultDeps): void {
-  onNotebookChange((content) => {
-    checkProposalDrift(deps, content);
+  let activeUiCtx: ExtensionContext | null = null;
+  const pushStatusWidget = (ctx: ExtensionContext | null, update: ProposalStatusUpdate) => {
+    if (!ctx) return;
+    try {
+      ctx.ui.setWidget(OrbitWidgetKey.ProposalStatus, encodeJsonWidget(update));
+    } catch {
+      // headless or shell without widget support
+    }
+  };
+
+  activeProposalStatusSink = (update) => {
+    deps.onStatusChange?.(update);
+    pushStatusWidget(activeUiCtx, update);
+  };
+
+  const wiredDeps: ProposalDeps = {
+    ...deps,
+    onStatusChange: activeProposalStatusSink,
+  };
+
+  unsubscribeProposalDrift?.();
+  unsubscribeProposalDrift = onNotebookChange((content) => {
+    checkProposalDrift(wiredDeps, content);
   });
 
   // The eval-only template replay is read once, before the model's first turn.
-  pi.on("session_start", async () => {
-    const nb = deps.notebookPath();
+  pi.on("session_start", async (_event, ctx) => {
+    activeUiCtx = ctx;
+    const nb = wiredDeps.notebookPath();
     primeTemplateReplay(nb ? path.dirname(nb) : process.cwd());
+  });
+  pi.on("before_agent_start", async (_event, ctx) => {
+    activeUiCtx = ctx;
   });
 
   pi.registerTool({
@@ -818,7 +947,7 @@ element, on a multiple input it takes them all in one job.`,
       ),
     }),
     async execute(_id, params, signal) {
-      const result = await propose(deps, params as ProposeParams, signal);
+      const result = await propose(wiredDeps, params as ProposeParams, signal);
       if (!result.ok) {
         return toolText(
           `Not proposed -- fix these and call loom_propose again:\n- ${result.problems.join("\n- ")}`,
@@ -836,13 +965,18 @@ element, on a multiple input it takes them all in one job.`,
           ? `\n\nFormats not checked (Galaxy will say at submission if they're wrong):\n- ` +
             result.formatsUnchecked.join("\n- ")
           : "";
+      const cardDetails = buildProposalCardDetails(result.proposal, {
+        resolvedVersion: result.resolvedVersion,
+        mappedOver: result.mappedOver,
+        formatsUnchecked: result.formatsUnchecked,
+        status: "pending",
+      });
       return toolText(
         `Proposed ${id}. Show the user this table and ask them to type /approve ${id} ` +
           `(or say what to change). Do not submit this run until they have approved it.` +
           `${mapped}\n\n${result.table}${unchecked}`,
         {
-          proposalId: id,
-          predicate: describePredicate(result.proposal.predicate),
+          ...cardDetails,
           ...(result.mappedOver.length > 0 ? { mappedOver: result.mappedOver } : {}),
         },
       );
@@ -850,20 +984,25 @@ element, on a multiple input it takes them all in one job.`,
   });
 
   const reply = (ctx: ExtensionContext, r: CommandReply) => {
+    activeUiCtx = ctx;
     try {
       ctx.ui.notify(r.message, r.level);
     } catch {
       // headless or stale context; the activity log has the record
+    }
+    if (r.statusUpdate) {
+      pushStatusWidget(ctx, r.statusUpdate);
     }
   };
 
   pi.registerCommand("approve", {
     description: "Approve a pending Galaxy run proposal: /approve <proposal-id> [--yes]",
     handler: async (args: string | undefined, ctx: ExtensionContext) => {
+      activeUiCtx = ctx;
       const confirm = ctx.hasUI
         ? (title: string, message: string) => ctx.ui.confirm(title, message)
         : undefined;
-      const r = await approveCommand(deps, args ?? "", { confirm });
+      const r = await approveCommand(wiredDeps, args ?? "", { confirm });
       reply(ctx, r);
       // A slash command starts no turn, so without this the approved run waits
       // for the user's next message. Only the user's /approve reaches here.
@@ -879,14 +1018,16 @@ element, on a multiple input it takes them all in one job.`,
   pi.registerCommand("revoke", {
     description: "Revoke the approval of a Galaxy run proposal: /revoke <proposal-id>",
     handler: async (args: string | undefined, ctx: ExtensionContext) => {
-      reply(ctx, await revokeCommand(deps, args ?? ""));
+      activeUiCtx = ctx;
+      reply(ctx, await revokeCommand(wiredDeps, args ?? ""));
     },
   });
 
   pi.registerCommand("pending", {
     description: "List Galaxy run proposals waiting for approval",
     handler: async (_args: string | undefined, ctx: ExtensionContext) => {
-      reply(ctx, await pendingCommand(deps));
+      activeUiCtx = ctx;
+      reply(ctx, await pendingCommand(wiredDeps));
     },
   });
 }
