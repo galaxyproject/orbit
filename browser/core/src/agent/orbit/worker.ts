@@ -17,9 +17,10 @@ import {
   type Storage,
 } from "@earendil-works/pi-durable";
 
+import { setGalaxyTransport } from "../../../../../extensions/orbit/galaxy-api";
 import { registeredGalaxyTools } from "../../../../../extensions/orbit/galaxy-tool-source";
 import { createPage, listHistoryPages } from "../../../../../extensions/orbit/galaxy-pages-api";
-import { pollGalaxyNow } from "../../../../../extensions/orbit/galaxy-poller";
+import { clearAuthBlocked, pollGalaxyNow } from "../../../../../extensions/orbit/galaxy-poller";
 import { galaxyBackgroundIdle } from "../../../../../extensions/orbit/galaxy-reconcile";
 import { captureLateSubmission } from "../../../../../extensions/orbit/galaxy-submission-capture";
 import { isSubmissionTool } from "../../../../../extensions/orbit/galaxy-submission";
@@ -97,6 +98,7 @@ const orbitBrand = (brand: Brand): Brand => ({ ...brand, id: `${brand.id}-orbit`
 let detach: (() => Promise<unknown>) | undefined;
 let held: Waiting;
 let readOnly = false;
+let activeGalaxyCreds: { root: string; key?: string; credentials?: RequestCredentials } | undefined;
 
 /**
  * Confirmations waiting on the user. `run` marks one a run's tool call opened (it has the call's
@@ -146,7 +148,59 @@ function decline(id: ConversationId, runOnly = false) {
 const pageKey = (id: ConversationId) => `${env.root}/${id}/notebook.md`;
 
 /** A conversation's watch, sleeping between ticks, woken when something asks it to look now. */
-const { wake, woken, clear: clearWakeups } = wakeups();
+const { wake, wakeAll, woken, forget, clear: clearWakeups } = wakeups();
+
+/**
+ * Update Orbit's Galaxy transport and wake parked watches when Galaxy credentials or root change.
+ * - On full `open`, `config.galaxy_key` / `config.credentials` are authoritative (so omitting
+ *   `galaxy_key` switches from API key to cookie auth), and cookie-auth reconnects always wake
+ *   parked watches so a browser re-login recovers immediately.
+ * - On partial `switch`, omitted Galaxy fields keep their current values and model-only switches
+ *   never wake an auth-paused watch.
+ */
+function refreshGalaxyCredentials(
+  config: Partial<OpenRequest["config"]>,
+  mode: "open" | "switch",
+): boolean {
+  if (!activeGalaxyCreds) return false;
+  const nextRootRaw = config.galaxy_root ?? activeGalaxyCreds.root;
+  const nextKey =
+    mode === "open"
+      ? config.galaxy_key
+      : config.galaxy_key !== undefined
+        ? config.galaxy_key
+        : activeGalaxyCreds.key;
+  const nextCreds =
+    mode === "open"
+      ? config.credentials
+      : config.credentials !== undefined
+        ? config.credentials
+        : activeGalaxyCreds.credentials;
+  const nextGalaxy = connectGalaxy({ root: nextRootRaw, credentials: nextCreds });
+  const changed =
+    nextGalaxy.root !== activeGalaxyCreds.root ||
+    nextKey !== activeGalaxyCreds.key ||
+    nextCreds !== activeGalaxyCreds.credentials;
+  if (changed) {
+    const nextUrl = new URL(nextGalaxy.root, env.base()).href.replace(/\/+$/, "");
+    activeGalaxyCreds = { root: nextGalaxy.root, key: nextKey, credentials: nextCreds };
+    setGalaxyTransport({
+      fetch: galaxyFetch({
+        root: nextGalaxy.root,
+        key: nextKey,
+        credentials: nextCreds,
+        maxRetryWaitMs: RETRY_BUDGET_MS,
+      }),
+      credentials: () => ({ url: nextUrl, apiKey: nextKey ?? "cookie" }),
+    });
+  }
+  if (changed || (mode === "open" && nextKey === undefined)) {
+    clearAuthBlocked();
+    wakeAll();
+    return true;
+  }
+  return false;
+}
 
 let watch: ReturnType<typeof orbitWatch>;
 
@@ -158,16 +212,20 @@ const makeWatch = (pollMs?: number) =>
     poll: (options) => pollGalaxyNow(options),
     background: async (id) => {
       // A watch resumed while the runtime is still opening: busy, so it looks again shortly.
-      if (!runtime) return true;
+      if (!runtime) return { busy: true };
       const key = pageKey(id);
       // Not shown since this worker started (a reload): its store comes from its binding.
       if (!installedRecordStoreFor(key)) {
         const bound = await runtime!.harness.snapshot(Binding, id, context);
         // No page yet: nothing has been written that could move.
-        if (!bound?.pageId) return false;
+        if (!bound?.pageId) return { busy: false };
         addRecordStore(await recordFor(id));
       }
-      return (await pollGalaxyNow({ recordKey: key })).inProgress > 0;
+      const tick = await pollGalaxyNow({ recordKey: key });
+      return {
+        busy: tick.inProgress > 0 || tick.authError !== undefined,
+        ...(tick.authError ? { authError: tick.authError } : {}),
+      };
     },
     delivered: (recordKey, keys) => submissionLedger().delivered(recordKey, keys),
     settled: (id, settled) => {
@@ -176,6 +234,17 @@ const makeWatch = (pollMs?: number) =>
     held: (id) => {
       if (conversation?.id === id) void postHeld().catch(failed);
     },
+    authPaused: (id, err) => {
+      if (conversation?.id === id) {
+        post({
+          type: "notice",
+          level: "warning",
+          text: `Galaxy authentication failed (HTTP ${err.status}) -- background polling is paused until you sign in or reconnect.`,
+          conversationId: id,
+        });
+      }
+    },
+    finished: forget,
     woken,
   });
 
@@ -341,10 +410,13 @@ function current(started: { generation: number; attempt: number }) {
 }
 
 async function open(request: OpenRequest) {
-  // Once booted, a second open (the other-tab handover) finds the brain here already. While one
-  // is still booting, only "Use it here" goes ahead: the open it follows waits on the other tab's
-  // lock, perhaps for good.
-  if (orbit || (opening && !request.steal)) return;
+  // Once booted, a second open (the other-tab handover or credential reconnect) finds the brain
+  // here already; only refresh transport and wake parked watches when Galaxy credentials changed.
+  if (orbit) {
+    refreshGalaxyCredentials(request.config, "open");
+    return;
+  }
+  if (opening && !request.steal) return;
   opening = true;
   const started = { generation, attempt: ++attempt };
   try {
@@ -385,10 +457,11 @@ async function boot(request: OpenRequest, started: { generation: number; attempt
     key: request.config.galaxy_key,
     credentials: request.config.credentials,
   };
+  activeGalaxyCreds = { ...galaxyOptions };
   // The browser's own tools read the conversation a call runs in when it runs.
   const shell: ShellToolHost = {
     clients: (signal) => ({
-      galaxy: connectGalaxy({ ...galaxyOptions, signal }),
+      galaxy: connectGalaxy({ ...(activeGalaxyCreds ?? galaxyOptions), signal }),
       web: connectWeb(signal),
       python: { ...python, run: (code) => python.run(code, signal) },
     }),
@@ -449,10 +522,13 @@ async function boot(request: OpenRequest, started: { generation: number; attempt
     },
     ownSkills: ownSkillFiles(flavor.skills ?? {}, brand.id),
     readSkill: env.readSkill,
-    secrets: () =>
-      [runtime?.apiKey, request.config.galaxy_key].filter(
-        (s): s is string => typeof s === "string",
+    secrets: () => [
+      ...new Set(
+        [runtime?.apiKey, request.config.galaxy_key, activeGalaxyCreds?.key].filter(
+          (s): s is string => typeof s === "string",
+        ),
       ),
+    ],
     ui: {
       ask: async (request, id, signal) =>
         request.kind === "confirm" ? ask(request.title, request.message, id, signal) : undefined,
@@ -599,6 +675,7 @@ export async function stopOrbitWorker(): Promise<void> {
     choosing = undefined;
     held = undefined;
     readOnly = false;
+    activeGalaxyCreds = undefined;
     confirms.clear();
     queue = Promise.resolve();
   }
@@ -655,7 +732,11 @@ async function handle(data: PageMessage) {
       "new",
     );
   } else if (data.type === "switch") {
-    await reply(data.id, () => runtime!.switchModel(conversation!, data.config));
+    await reply(data.id, async () => {
+      const result = await runtime!.switchModel(conversation!, data.config);
+      refreshGalaxyCredentials(data.config, "switch");
+      return result;
+    });
   } else if (data.type === "export") {
     await reply(data.id, () => runtime!.export(conversation!, data.title));
   } else if (data.type === "saved") {

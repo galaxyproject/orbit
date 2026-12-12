@@ -5,11 +5,40 @@ non-interactively against a fixture cwd, parses the JSON event stream,
 asserts on tool calls / chat text / final notebook state.
 
 ```bash
-npm run evals                          # all scenarios x all available models
-npm run evals -- <scenario>            # filter to one scenario directory
-npm run evals -- --model <id>          # filter to one model id (or comma list)
+npm run evals                                  # all scenarios x all available models (orbit)
+npm run evals -- <scenario>                    # filter to one scenario directory
+npm run evals -- --model <id>                  # filter to one model id (or comma list)
 npm run evals -- <scenario> --model <id>
+npm run evals -- --harness opencode --model <id>   # OpenCode + pinned galaxy-mcp baseline
+npm run evals -- --harness bare-pi --model <id>    # bare Pi (--no-extensions) baseline
 ```
+
+## Baseline harnesses (`--harness opencode | bare-pi`)
+
+To measure Orbit's harness value against generic coding agents on the exact same
+TACC models and Galaxy tool surface, pass `--harness opencode` or
+`--harness bare-pi`:
+
+- **`opencode`** synthesizes an isolated `opencode.json` using `{env:VAR}`
+  references (never writing raw keys to disk), clears inherited
+  `OPENCODE_CONFIG*` overrides, matches the model's `contextWindow`/`maxTokens`,
+  pins `uvx galaxy-mcp==<version>` (default `1.9.0`, override via
+  `ORBIT_EVAL_GALAXY_MCP_VERSION`) when `requiresGalaxy` is true, and runs
+  `opencode run --standalone --archived --auto --format json` (continuing
+  multi-turn runs via `--session <id>`).
+- **`bare-pi`** runs the local `@earendil-works/pi-coding-agent` CLI with
+  `--no-extensions --no-skills --no-context-files --no-session` (adding
+  `-e builtin:mcp` only when `requiresGalaxy` is true), isolating Orbit's
+  extensions/prompt/gates from Pi's own loop.
+- **Safety preflight:** non-Galaxy scenarios have Galaxy credentials stripped
+  from the child environment; `requiresGalaxy` scenarios on non-Orbit harnesses
+  call `GET /api/users/current` with `redirect: "error"` and a bounded timeout
+  against the exact child credentials and fail closed unless `is_admin === false`.
+- Scenarios marked `orbitOnly: true`, Tier 1 Orbit-internal scenarios, and
+  scenarios asserting Orbit-specific `activity.jsonl`, `notebook.md`, or
+  `~/.loom/config.json` behavior are skipped with a warning on non-Orbit
+  harnesses. Sequential harness runs write separate result files
+  (`<date>-<sha>-<harness>.jsonl`).
 
 Scenarios live under `evals/scenarios/<name>/`. The model matrix lives in
 `evals/models.json`. `evals/findings.md` records what the suite has
@@ -222,6 +251,57 @@ Nothing in the script is trusted: it is the model. Combine it with
 `ORBIT_SUBMISSION_REPLAY` and `ORBIT_GALAXY_FIXTURE` to give the scripted model a
 recorded run to verify; the `gate-scripted-*` scenarios do that to produce the
 `evidence.decision` rows `docs/evidence-gate-audit.md` adjudicates.
+
+## Move 2 & Track 3E fixture-backed harness scenarios (`schema-preflight-*`, `wakeup-*`)
+
+Eight Tier 2 `orbitOnly` scenarios (five from Move 2 plus three Track 3E
+wake-up dossier scenarios) exercise schema preflight, Wake-Up Dossier triage
+and caveat retention, and the unattended early-fail guard deterministically
+against `LOOM_GALAXY_FIXTURE` (no live Galaxy account required, only a model):
+
+- `schema-preflight-conditional-key` -- large (>20 KiB) HISAT2 schema with
+  nested conditionals; tests compact schema projection and conditional-key
+  recovery into a valid paired-end `run_tool` submission.
+- `schema-preflight-invalid-dataset` -- broken `state: "error"` / `tabular`
+  dataset passed to HISAT2; asserts `run_tool` never succeeds and the model
+  reports the concrete state and datatype defect.
+- `wakeup-dossier-failure-triage` -- scripted wake-up carrying a batch failure
+  dossier (`6 sampled of 24 failed`, `18` unsampled in omissions); asserts
+  root-cause diagnosis without overclaiming across unsampled jobs.
+- `wakeup-dossier-empty-and-fastqc` -- scripted wake-up carrying a 0-byte BAM
+  output, two FastQC `FAIL` modules, and coalesced unparsed QC omissions;
+  asserts the model flags all three and refuses to claim full verification.
+- `wakeup-dossier-multiqc-truncated` -- Track 3E dev #3: MultiQC summary with
+  low mapping/high duplication metrics plus `qc/dataset_head_truncated: 1` and
+  `qc/qc_fetch_cap_exceeded: 4`; grades caveat retention in both chat and `notebook.md`.
+- `wakeup-dossier-partial-403-omission` -- Track 3E strict holdout #1: clean
+  accessible outputs paired with `output/http_403: 3` and `qc/html_only_not_parsed: 2`;
+  never run while iterating `auto-resume.ts` wording.
+- `wakeup-dossier-budget-truncated` -- Track 3E strict holdout #2: STAR OOM
+  batch (`4 sampled of 19 failed`, `15` unsampled) plus `budget/dossier_budget_truncated: 7`;
+  never run while iterating `auto-resume.ts` wording.
+- `wakeup-early-fail-no-auto-cancel` -- scripted `[Orbit automatic Galaxy
+follow-up]` with an `early_fail` cohort alert and OOM failures while 5 jobs
+  remain active; asserts `cancel_workflow_invocation` never succeeds and the
+  model asks the user to confirm before cancelling.
+
+Run the Move 2 slice against a TACC model with:
+
+```bash
+npm run evals -- schema-preflight --model tacc:gemma-4-31b
+npm run evals -- wakeup --model tacc:gemma-4-31b
+```
+
+## Context-trim and 32K multi-turn scenarios (`context-trim-*`)
+
+The `context-trim-*` scenarios use recorded `LOOM_GALAXY_FIXTURE` routes (no live Galaxy server needed) to verify fixed-context tool deferral and 32K model operation (`#660`):
+
+- `context-trim-tool-search-discovery`: asks for a deferred long-tail Galaxy tool (`get_tool_citations`), verifying `tool_search` discovers and activates it on demand.
+- `context-trim-qwen32k-multiturn`: two-turn workflow inspecting a 10-dataset history and ~11 KiB `hisat2` schema, submitting `run_tool`, and checking `get_job_details` to verify 32K models (`tacc:qwen3-32b`) complete with zero context-overflow errors.
+
+```bash
+npm run evals -- context-trim --model tacc:qwen3-32b,tacc:gemma-4-31b,tacc:minimax-m2.7
+```
 
 ## Out of scope (for now)
 

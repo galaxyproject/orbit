@@ -63,6 +63,8 @@ export interface TerminalEventInput {
   notebookAnchor?: string;
   detail?: string;
   key: string;
+  /** When set on a terminal job event, prunes any kept delivered early_fail alert for that cohort. */
+  closedCohortId?: string;
 }
 
 export interface TerminalEvent extends TerminalEventInput {
@@ -113,11 +115,14 @@ export function isClosedSubmission(entry: SubmissionEntry): boolean {
 }
 
 /**
- * A delivered "failing" event is kept: the invocation's block stays in flight, so every tick
- * sees the failure again, and the kept key is what stops a second announcement.
+ * A delivered mid-flight failure ("failing" or "early_fail") is kept: the run's blocks stay in
+ * flight, so subsequent ticks and restarts see the failure again, and the kept key is what stops
+ * a second announcement.
  */
 function keepsAfterDelivery(event: TerminalEvent): boolean {
-  return event.state === "delivered" && event.outcome === "failing";
+  return (
+    event.state === "delivered" && (event.outcome === "failing" || event.outcome === "early_fail")
+  );
 }
 
 /** Closed entries and settled events go; what is still open, reserved or undelivered stays. */
@@ -281,11 +286,31 @@ export function createMemoryLedger(
         event.state = "delivered";
         if (keepsAfterDelivery(event)) continue;
         keyed.delete(key);
-        // The run ended, so its failure can't be seen again: the kept key has done its job.
+        // The run (or mapped cohort) ended, so its mid-flight alert can't recur: drop the kept key.
         for (const [kept, other] of keyed) {
-          if (other.id === event.id && other.kind === event.kind && keepsAfterDelivery(other)) {
+          if (!keepsAfterDelivery(other)) continue;
+          const matchesRun = other.id === event.id && other.kind === event.kind;
+          const matchesClosedCohort =
+            event.closedCohortId !== undefined &&
+            other.kind === "job" &&
+            other.outcome === "early_fail" &&
+            other.id === event.closedCohortId;
+          if (matchesRun || matchesClosedCohort) {
             keyed.delete(kept);
           }
+        }
+      }
+      // Bound retained delivered early_fail keys per record so orphaned cohorts can never grow unbounded.
+      const keptEarlyFailKeys = [...keyed.entries()]
+        .filter(([, e]) => e.state === "delivered" && e.outcome === "early_fail")
+        .map(([k]) => k);
+      const maxKeptEarlyFail = 100;
+      if (keptEarlyFailKeys.length > maxKeptEarlyFail) {
+        for (const staleKey of keptEarlyFailKeys.slice(
+          0,
+          keptEarlyFailKeys.length - maxKeptEarlyFail,
+        )) {
+          keyed.delete(staleKey);
         }
       }
       await persisted();
@@ -314,6 +339,11 @@ let fallback: SubmissionLedger | null = null;
 export function setSubmissionLedger(ledger: SubmissionLedger | null): void {
   installed = ledger;
   if (ledger === null) fallback = null;
+}
+
+/** True when a shell or host explicitly installed a ledger via setSubmissionLedger. */
+export function hasInstalledSubmissionLedger(): boolean {
+  return installed !== null;
 }
 
 export function submissionLedger(): SubmissionLedger {

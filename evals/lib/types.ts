@@ -16,6 +16,10 @@ export interface Assertions {
   events?: {
     mustInclude?: string[];
     mustNotInclude?: string[];
+    /** Reject any context-overflow assistant error, silent overflow, or overflow compaction. */
+    noContextOverflow?: boolean;
+    /** Reject assistant `stopReason: "error"` turns unless recovered by `auto_retry_end { success: true }`. */
+    noAssistantErrors?: boolean;
   };
   chatText?: {
     mustInclude?: string[];
@@ -133,6 +137,10 @@ export interface NotebookAssertions {
   contains?: string[];
   /** none of these strings may appear */
   mustNotContain?: string[];
+  /** every regex pattern (compiled as `new RegExp(p)`) must match the notebook content */
+  mustMatch?: string[];
+  /** none of these regex patterns may match the notebook content */
+  mustNotMatch?: string[];
   /** structural checks on the latest plan section */
   plan?: PlanAssertions;
 }
@@ -171,10 +179,19 @@ export interface PlanAssertions {
   mentionsNoneOf?: string[];
 }
 
+export type EvalHarness = "orbit" | "opencode" | "bare-pi";
+
 export interface Scenario {
   name: string;
   description?: string;
   tier: 1 | 2;
+  /**
+   * True when the scenario asserts Orbit-specific conventions (notebook.md
+   * gates, slash commands, registry/activity.jsonl) that non-Orbit baseline
+   * harnesses do not implement. Skipped with a warning when `--harness` is
+   * `opencode` or `bare-pi`.
+   */
+  orbitOnly?: boolean;
   /**
    * Tier 2 scenarios that exercise the agent loop set this true; the runner
    * crosses them with every model in evals/models.json that has its env
@@ -278,6 +295,8 @@ export interface ModelMatrix {
 export interface ScenarioRun {
   scenarioDir: string;
   scenario: Scenario;
+  /** Which harness executed this run. Defaults to "orbit". */
+  harness?: EvalHarness;
   /** null for Tier 1 scenarios that don't traverse the matrix. */
   model: ModelEntry | null;
   /** 0-based index of this run within its (scenario, model) cell. */
@@ -318,6 +337,7 @@ export interface CellDimension {
 export interface Cell {
   scenarioName: string;
   modelId: string;
+  harness?: EvalHarness;
   runs: number;
   dimensions: Partial<Record<Dimension, CellDimension>>;
 }

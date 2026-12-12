@@ -1,0 +1,104 @@
+{
+  "routes": [
+    {
+      "method": "GET",
+      "path": "/api/histories",
+      "responses": [
+        {
+          "status": 200,
+          "body": [{ "id": "1200000000000001", "name": "RNA-seq QC and Alignment" }]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/histories/1200000000000001",
+      "responses": [
+        {
+          "status": 200,
+          "body": { "id": "1200000000000001", "name": "RNA-seq QC and Alignment", "state": "ok" }
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/histories/1200000000000001/contents",
+      "responses": [
+        {
+          "status": 200,
+          "body": [
+            {
+              "id": "d200000000000001",
+              "name": "aligned_reads.bam",
+              "extension": "bam",
+              "state": "ok",
+              "file_size": 0,
+              "deleted": false
+            },
+            {
+              "id": "d200000000000002",
+              "name": "FastQC raw_data",
+              "extension": "txt",
+              "state": "ok",
+              "file_size": 41200,
+              "deleted": false
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/invocations/a200000000000001",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "a200000000000001",
+            "state": "scheduled",
+            "history_id": "1200000000000001",
+            "outputs": {
+              "aligned_reads": { "id": "d200000000000001", "src": "hda" },
+              "fastqc_raw": { "id": "d200000000000002", "src": "hda" }
+            },
+            "steps": []
+          }
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/datasets/d200000000000001",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "d200000000000001",
+            "name": "aligned_reads.bam",
+            "extension": "bam",
+            "state": "ok",
+            "file_size": 0,
+            "deleted": false
+          }
+        }
+      ]
+    },
+    {
+      "method": "GET",
+      "path": "/api/datasets/d200000000000002",
+      "responses": [
+        {
+          "status": 200,
+          "body": {
+            "id": "d200000000000002",
+            "name": "FastQC raw_data",
+            "extension": "txt",
+            "state": "ok",
+            "file_size": 41200,
+            "deleted": false
+          }
+        }
+      ]
+    }
+  ]
+}

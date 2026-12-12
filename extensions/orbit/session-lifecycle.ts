@@ -22,12 +22,143 @@ import * as fs from "fs";
 import * as path from "path";
 import { readEnv } from "../../shared/orbit-env.js";
 import { capabilityProfile } from "../../shared/capability-profile.js";
+import { hasUsableToolSearch, syncSessionDeferredTools } from "./galaxy-tool-exposure";
+import { registerOrbitMcpServers } from "./mcp-servers";
 import {
   closeSessionRegistry,
   openSessionRegistry,
   recordActiveAtShutdown,
 } from "./registry-runtime";
 import { getGalaxyConfig } from "./galaxy-api";
+import {
+  createMemoryLedger,
+  hasInstalledSubmissionLedger,
+  setSubmissionLedger,
+  submissionLedger,
+  type LedgerState,
+  type SubmissionLedger,
+} from "./submission-ledger";
+
+const LEDGER_FILENAME = "submission-ledger.json";
+const RENAME_RETRIES = 5;
+let ledgerWriteSeq = 0;
+let desktopFileLedger: { dir: string; ledger: SubmissionLedger } | null = null;
+
+async function atomicRename(src: string, dst: string): Promise<void> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < RENAME_RETRIES; attempt++) {
+    try {
+      fs.renameSync(src, dst);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code !== "EPERM" && code !== "EBUSY" && code !== "EACCES") break;
+      if (attempt + 1 < RENAME_RETRIES) {
+        await new Promise((resolve) => setTimeout(resolve, 10 * 2 ** attempt));
+      }
+    }
+  }
+  throw lastErr;
+}
+
+function parsePersistedLedgerState(raw: string): LedgerState {
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error("expected JSON object");
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (!Array.isArray(obj.entries)) throw new Error("missing entries array");
+  if (!obj.events || typeof obj.events !== "object" || Array.isArray(obj.events)) {
+    throw new Error("missing events map");
+  }
+  for (const list of Object.values(obj.events as Record<string, unknown>)) {
+    if (!Array.isArray(list)) throw new Error("malformed events entry");
+  }
+  if (!obj.histories || typeof obj.histories !== "object" || Array.isArray(obj.histories)) {
+    throw new Error("missing histories map");
+  }
+  for (const entry of Object.values(obj.histories as Record<string, unknown>)) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error("malformed histories entry");
+    }
+  }
+  return {
+    entries: obj.entries as LedgerState["entries"],
+    events: obj.events as LedgerState["events"],
+    histories: obj.histories as LedgerState["histories"],
+  };
+}
+
+/**
+ * Open a sync-fs file-backed SubmissionLedger under `<analysisDir>/.loom/submission-ledger.json`
+ * for Desktop and CLI sessions. Uses atomic tmp-file + rename replacement so a crash never leaves
+ * a half-written ledger. Corrupt JSON starts empty with a visible warning; an unwritable directory
+ * falls back to an in-memory ledger with a visible warning.
+ */
+export function openDesktopFileSubmissionLedger(analysisDir: string): {
+  ledger: SubmissionLedger;
+  warning?: string;
+  fileBacked: boolean;
+} {
+  const loomDir = path.join(analysisDir, ".loom");
+  const ledgerPath = path.join(loomDir, LEDGER_FILENAME);
+  let state: LedgerState | undefined;
+  let warning: string | undefined;
+
+  try {
+    fs.mkdirSync(loomDir, { recursive: true });
+    fs.accessSync(loomDir, fs.constants.W_OK);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn("[submission-ledger] ledger directory unwritable, falling back to memory:", err);
+    return {
+      ledger: createMemoryLedger(),
+      warning: `Orbit submission ledger could not be stored in ${loomDir} (${msg}) -- falling back to an in-memory ledger.`,
+      fileBacked: false,
+    };
+  }
+
+  if (fs.existsSync(ledgerPath)) {
+    try {
+      const raw = fs.readFileSync(ledgerPath, "utf8");
+      if (raw.trim().length === 0) {
+        console.warn("[submission-ledger] empty/corrupt ledger file, starting empty:", ledgerPath);
+        warning = `Orbit submission ledger at ${ledgerPath} was empty/corrupt and has been reset -- continuing with an empty ledger.`;
+      } else {
+        state = parsePersistedLedgerState(raw);
+      }
+    } catch (err) {
+      console.warn("[submission-ledger] corrupt ledger file, starting empty:", ledgerPath, err);
+      warning = `Orbit submission ledger at ${ledgerPath} was corrupt and has been reset -- continuing with an empty ledger.`;
+    }
+  }
+
+  const persist = async (nextState: LedgerState): Promise<void> => {
+    fs.mkdirSync(loomDir, { recursive: true });
+    const tmpPath = `${ledgerPath}.${process.pid}.${Date.now()}.${++ledgerWriteSeq}.tmp`;
+    let renamed = false;
+    try {
+      fs.writeFileSync(tmpPath, JSON.stringify(nextState), "utf8");
+      await atomicRename(tmpPath, ledgerPath);
+      renamed = true;
+    } finally {
+      if (!renamed) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch {
+          /* best-effort cleanup */
+        }
+      }
+    }
+  };
+
+  return {
+    ledger: createMemoryLedger({ ...(state ? { state } : {}), persist }),
+    ...(warning ? { warning } : {}),
+    fileBacked: true,
+  };
+}
 
 // Tracked across the session so the shutdown handler can write a complete
 // `loom-session` block. ctx is per-event; we can't read it on shutdown
@@ -113,6 +244,33 @@ export function registerSessionLifecycle(pi: ExtensionAPI): void {
         return true; // stale context: let the ack timeout decide
       }
     };
+    const profile = capabilityProfile();
+    const notebookPath = getNotebookPath();
+    const analysisDir =
+      profile.notebook === "page" && notebookPath ? path.dirname(notebookPath) : process.cwd();
+
+    // Persist the submission ledger on Desktop/CLI BEFORE starting the poller so the first tick
+    // settles any pre-crash reservations and dedupes delivered mid-flight alerts across restarts.
+    // Preserve any host-installed ledger (e.g., server-side Postgres) and reuse our existing file
+    // ledger instance when session_start re-fires on the same analysisDir.
+    if (profile.files && profile.ui !== "worker") {
+      const customHostLedger =
+        hasInstalledSubmissionLedger() &&
+        (!desktopFileLedger || submissionLedger() !== desktopFileLedger.ledger);
+      if (!customHostLedger) {
+        if (
+          !desktopFileLedger ||
+          desktopFileLedger.dir !== analysisDir ||
+          !hasInstalledSubmissionLedger()
+        ) {
+          const opened = openDesktopFileSubmissionLedger(analysisDir);
+          desktopFileLedger = { dir: analysisDir, ledger: opened.ledger };
+          setSubmissionLedger(opened.ledger);
+          if (opened.warning) toast(opened.warning, "warning");
+        }
+      }
+    }
+
     startGalaxyPoller(toast, resumeFn);
 
     // Live Galaxy history for the dashboard panel, pushed from the poller tick
@@ -131,11 +289,6 @@ export function registerSessionLifecycle(pi: ExtensionAPI): void {
     // It hangs off the record the way the activity log does: a page record's
     // key is per conversation, so two pages hosted by one worker never share
     // approvals, while a file record's dirname is the cwd it always was.
-    const notebookPath = getNotebookPath();
-    const analysisDir =
-      capabilityProfile().notebook === "page" && notebookPath
-        ? path.dirname(notebookPath)
-        : process.cwd();
     const registry = openSessionRegistry({
       analysisDir,
       sessionId: sessionStart.id,
@@ -147,7 +300,22 @@ export function registerSessionLifecycle(pi: ExtensionAPI): void {
 
     // The worker starts a session on every panel open, conversation switch and reload, so a
     // greeting there would be a model call each time and a turn nobody asked for.
-    if (capabilityProfile().ui === "worker") return;
+    if (profile.deferredTools === true) {
+      syncSessionDeferredTools(pi);
+      if (
+        profile.mcpServers &&
+        typeof pi.getAllTools === "function" &&
+        !hasUsableToolSearch(pi.getAllTools()) &&
+        typeof pi.registerMcpServer === "function"
+      ) {
+        // Flip registered MCP configs (such as brc-analytics) back to direct before
+        // async server discovery completes, otherwise late-connecting MCP tools remain
+        // hidden in hosts without tool_search.
+        registerOrbitMcpServers(pi, { deferredTools: false });
+      }
+    }
+
+    if (profile.ui === "worker") return;
 
     const freshSession = readEnv("FRESH_SESSION") === "1";
     const isResume = process.argv.includes("--continue");
