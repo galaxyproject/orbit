@@ -15,7 +15,8 @@
  * in the signed registry. Any later edit that changes what the proposal
  * amounts to revokes the approval on the next read of the notebook.
  *
- * Submission still goes through the existing tools until `loom_submit` lands.
+ * Approved runs are submitted through `loom_submit` (`submit-commands.ts`),
+ * which dispatches strictly from the frozen Spec and template.
  */
 
 import { randomBytes } from "crypto";
@@ -113,16 +114,18 @@ function assertionDefinitions(_ids: string[]): Map<string, unknown> {
   return new Map();
 }
 
-function activity(
+export function recordProposalActivity(
   deps: ProposalDeps,
   kind: string,
   source: string,
   payload: Record<string, unknown>,
-) {
+): void {
   const nb = deps.notebookPath();
   if (!nb) return;
   appendActivityEvent(path.dirname(nb), { timestamp: deps.now(), kind, source, payload });
 }
+
+const activity = recordProposalActivity;
 
 async function readRecordOrNull(nb: string): Promise<string | null> {
   try {
@@ -132,8 +135,8 @@ async function readRecordOrNull(nb: string): Promise<string | null> {
   }
 }
 
-/** Why this session can't record approvals, or null when it can. */
-function cannotWrite(session: SessionRegistry | null): string | null {
+/** Why this session can't record approvals or submissions, or null when it can. */
+export function registryWriteBlocker(session: SessionRegistry | null): string | null {
   if (!session) return "the approval registry isn't open in this session";
   if (session.unavailable)
     return `the approval registry couldn't be opened (${session.unavailable})`;
@@ -142,6 +145,8 @@ function cannotWrite(session: SessionRegistry | null): string | null {
   }
   return null;
 }
+
+const cannotWrite = registryWriteBlocker;
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Revoke on edit
@@ -407,6 +412,8 @@ export interface CommandReply {
   message: string;
   /** Set by /approve when it recorded a new live approval: the proposal to submit now. */
   approved?: string;
+  /** Exact 64-hex spec_revision recorded with `approved`, passed straight to `loom_submit`. */
+  specRevision?: string;
 }
 
 const PROPOSAL_ARG = /^\s*(\S+)\s*$/;
@@ -592,6 +599,7 @@ export async function approveCommand(
   return {
     level: "info",
     approved: id,
+    specRevision: result.specRevision,
     message:
       `Approved ${id} (attempt ${result.attemptId}, spec_revision ${result.specRevision.slice(0, 12)}).\n\n` +
       renderProposalTable(proposal, {
@@ -605,11 +613,17 @@ export async function approveCommand(
 }
 
 /** The turn /approve starts so the approved run is submitted straight away. */
-export function approvedRunPrompt(id: string): string {
+export function approvedRunPrompt(id: string, specRevision?: string): string {
+  if (specRevision) {
+    return (
+      `[Orbit approval] The user approved ${id} (spec_revision "${specRevision}"). ` +
+      `Submit it now by calling loom_submit({ proposal_id: "${id}", spec_revision: "${specRevision}" }). ` +
+      `Do not call raw Galaxy submission tools for an approved proposal.`
+    );
+  }
   return (
-    `[Orbit approval] The user approved ${id}. Submit exactly that run now with the Galaxy tools, ` +
-    `then record it with galaxy_job_record (or galaxy_invocation_record for a workflow), passing ` +
-    `proposalId: "${id}".`
+    `[Orbit approval] The user approved ${id}. Submit it now by calling loom_submit for ` +
+    `proposal_id "${id}" using the approved spec_revision.`
   );
 }
 
@@ -703,11 +717,9 @@ export type BindResult = { bound: true; attemptId: string } | { bound: false; re
 
 /**
  * Note that the agent says a run it recorded carries out an approved proposal.
- * Until `loom_submit` exists the agent submits with the ordinary tools, so this
- * is the agent's claim and is recorded as one: a `proposal.bound` activity row
- * naming the approval's attempt id. It changes nothing in the registry and
- * writes no harness field on the block -- a claim the harness didn't witness
- * must never read as a submission it did.
+ * Refuses binding when the proposal was already submitted via `loom_submit`;
+ * for legacy raw-tool runs this records the agent's claim as a `proposal.bound`
+ * activity row without modifying the registry.
  */
 export async function noteProposalBinding(
   deps: ProposalDeps,
@@ -720,9 +732,22 @@ export async function noteProposalBinding(
   const session = deps.registry();
   if (!session) return { bound: false, reason: "the approval registry isn't open in this session" };
   await checkProposalDriftNow(deps);
-  const live = liveApproval(sessionView(session), args.proposalId);
+  const view = sessionView(session);
+  const live = liveApproval(view, args.proposalId);
   if (!live) {
     return { bound: false, reason: `${args.proposalId} has no live approval in this session` };
+  }
+  const alreadySubmitted = Object.values(view.attempts).find(
+    (a) =>
+      a.approval?.proposal_id === args.proposalId &&
+      a.approval.status === "live" &&
+      (a.submission !== undefined || a.reservation?.state === "submitted"),
+  );
+  if (alreadySubmitted) {
+    return {
+      bound: false,
+      reason: `${args.proposalId} was already submitted through loom_submit (attempt ${alreadySubmitted.attempt_id}); manual binding is not needed`,
+    };
   }
   if (live.binding.step_anchor !== args.notebookAnchor) {
     return {
@@ -745,8 +770,18 @@ export async function noteProposalBinding(
 // Registration
 // ─────────────────────────────────────────────────────────────────────────────
 
-function toolText(text: string, details: Record<string, unknown>) {
+export function formatToolText(text: string, details: Record<string, unknown>) {
   return { content: [{ type: "text" as const, text }], details };
+}
+
+const toolText = formatToolText;
+
+export function notifyCommandReply(ctx: ExtensionContext, r: CommandReply): void {
+  try {
+    ctx.ui.notify(r.message, r.level);
+  } catch {
+    // headless or stale context; the activity log has the record
+  }
 }
 
 export function registerProposalCommands(pi: ExtensionAPI, deps: ProposalDeps = defaultDeps): void {
@@ -849,13 +884,7 @@ element, on a multiple input it takes them all in one job.`,
     },
   });
 
-  const reply = (ctx: ExtensionContext, r: CommandReply) => {
-    try {
-      ctx.ui.notify(r.message, r.level);
-    } catch {
-      // headless or stale context; the activity log has the record
-    }
-  };
+  const reply = notifyCommandReply;
 
   pi.registerCommand("approve", {
     description: "Approve a pending Galaxy run proposal: /approve <proposal-id> [--yes]",
@@ -871,7 +900,9 @@ element, on a multiple input it takes them all in one job.`,
       // session after the last one, so a turn started here either collides with
       // the next message or is cut off; there the next message has to say go.
       if (r.approved && ctx.mode !== "print" && ctx.mode !== "json") {
-        pi.sendUserMessage(approvedRunPrompt(r.approved), { deliverAs: "followUp" });
+        pi.sendUserMessage(approvedRunPrompt(r.approved, r.specRevision), {
+          deliverAs: "followUp",
+        });
       }
     },
   });

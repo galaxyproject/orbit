@@ -606,14 +606,15 @@ describe("Orbit on pi-host", () => {
       // (session_start, session_tree, session_shutdown, turn_start, tool_result). The Galaxy
       // status line keeps its own tool_execution_end beside the one index.ts still has.
       on: 71 + 7 + 1 + 2 + 3 + 1 + 5 + 1,
-      // Orbit's own tools (ena_runs among them) less the five page-sync tools, which a page
-      // record has no use for; the Galaxy family (the browser entry's 45 operations, list_jobs
-      // among them as Orbit's own, and the shell's three extras);
+      // Orbit's own tools (ena_runs and loom_submit among them) less the five page-sync tools,
+      // which a page record has no use for; the Galaxy family (the browser entry's 45 operations,
+      // list_jobs among them as Orbit's own, and the shell's three extras);
       // galaxy_read_output beside it; and the probe. mcp_read_output is MCP-only.
-      tools: 16 - 5 + 48 + 1 + 1,
-      // The real /reconcile, in the stub's place; /sync goes with the page-sync tools, and
-      // /connect and /profiles with the profiles a page-signed worker has none of.
-      commands: 21 - 3,
+      tools: 17 - 5 + 48 + 1 + 1,
+      // The real /reconcile, in the stub's place, plus /attribute and /receipt; /sync goes with
+      // the page-sync tools, and /connect and /profiles with the profiles a page-signed worker
+      // has none of.
+      commands: 23 - 3,
     });
     // No MCP server is registered under bare Galaxy tools, so nothing is refused.
     expect(notes.filter((n) => n.kind !== "silent" && n.phase === "register")).toEqual([]);
@@ -1002,6 +1003,8 @@ describe("Orbit on pi-host", () => {
     ledger.phase = "command";
     expect(await host.command("notebook", "")).toBe(true);
     expect(await host.command("status", "")).toBe(true);
+    expect(await host.command("receipt", "")).toBe(true);
+    expect(await host.command("attribute", "")).toBe(true);
     // Reads the writer registry the session opened over the in-memory fs. The command answers
     // without a registry too, so the mode is checked outright, and a fallback to read-only would
     // have reached the page as a warning.
