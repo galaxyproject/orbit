@@ -16,6 +16,11 @@ import { sectionsHeaded } from "../../shared/markdown-sections.js";
 import { pageContentHash } from "../../shared/page-content-hash.js";
 import { installedCapabilityProfile } from "../../shared/capability-profile-installed.js";
 import { ELISION_MARKER } from "../../shared/record-excerpt.js";
+import {
+  AUTO_CANCEL_REFUSAL_REASON,
+  clearAutoFollowUpTurn,
+  isAutoFollowUpTurnActive,
+} from "./auto-resume-turn";
 import { galaxyGet, getGalaxyConfig } from "./galaxy-api";
 import { malformedIdsRefusal, pageBody } from "./galaxy-page-ops";
 import type { RecordStore } from "./record-store";
@@ -438,11 +443,22 @@ async function withRunBlocks<T>(
 }
 
 /**
+ * Code-enforced no-auto-cancel: automatic poller follow-up turns may diagnose
+ * failures and offer cancellation, but cannot cancel Galaxy runs until the
+ * user sends real input.
+ */
+async function refuseAutoCancel(): Promise<string | undefined> {
+  if (!isAutoFollowUpTurnActive()) return undefined;
+  return AUTO_CANCEL_REFUSAL_REASON;
+}
+
+/**
  * Keyed by operation name. These are the brain's own checks; Galaxy's server validation stays
  * the backstop for anything they do not cover.
  */
 export const GALAXY_OP_POLICY: Record<string, GalaxyOpPolicy> = {
   run_tool: { check: unreadInputs },
+  cancel_workflow_invocation: { check: refuseAutoCancel },
   create_page: {
     check: async (args) => {
       const unaccepted = unrenderable("content", args.content);
@@ -516,5 +532,6 @@ export const GALAXY_OP_POLICY: Record<string, GalaxyOpPolicy> = {
 export function registerGalaxyOpPolicy(pi: ExtensionAPI): void {
   pi.on("session_start", () => {
     resetShownPages();
+    clearAutoFollowUpTurn();
   });
 }

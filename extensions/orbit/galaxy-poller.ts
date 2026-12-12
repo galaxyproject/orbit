@@ -48,12 +48,20 @@ import {
   type InvocationPersistHooks,
 } from "./tools";
 import {
+  GalaxyApiError,
+  galaxyGet,
   getGalaxyConfig,
   galaxyGetInvocation,
   galaxyGetJobDetails,
   sameGalaxyServer,
 } from "./galaxy-api";
 import { buildResumePrompt, isResumableOutcome, type GalaxyFollowUp } from "./auto-resume";
+import { assembleWakeUpDossierBatch } from "./galaxy-dossier-fetch";
+import {
+  detectJobCohortEarlyFailures,
+  enrichInvocationFailingAlert,
+  type EarlyFailAlert,
+} from "./galaxy-early-fail";
 import {
   applyJobPollUpdate,
   findJobBlocks,
@@ -77,6 +85,157 @@ import { capabilityProfile } from "../../shared/capability-profile.js";
 // GETs never invoke the model, so this is independent of the model-facing
 // status-read cooldown in galaxy-poll-guard.ts.
 const POLL_INTERVAL_MS = 15_000;
+
+/** Slow unattended re-probe cadence while Galaxy credentials are failing with 401/403. */
+export const AUTH_REPROBE_MS = 5 * 60_000;
+
+interface AuthBlockedState {
+  status: number;
+  message: string;
+  creds: { url: string; apiKey: string };
+  blockedAtMs: number;
+  lastProbeAtMs: number;
+  notified: boolean;
+}
+
+/**
+ * In-memory only: never logged, never persisted, never stores truncated key material.
+ * Cleared immediately when getGalaxyConfig() changes or when a re-probe succeeds.
+ */
+let authBlocked: AuthBlockedState | null = null;
+
+/** Clear any auth-paused state (called on session start, credential reconnect, or tests). */
+export function clearAuthBlocked(): void {
+  authBlocked = null;
+}
+
+function credsMatch(
+  a: { url: string; apiKey: string },
+  b: { url: string; apiKey: string },
+): boolean {
+  return a.url === b.url && a.apiKey === b.apiKey;
+}
+
+function extractHttpAuthError(err: unknown): { status: number; message: string } | null {
+  if (err instanceof GalaxyApiError && (err.status === 401 || err.status === 403)) {
+    return { status: err.status, message: err.message };
+  }
+  if (
+    err &&
+    typeof err === "object" &&
+    (err as { name?: unknown }).name === "GalaxyApiError" &&
+    typeof (err as { status?: unknown }).status === "number"
+  ) {
+    const status = (err as { status: number }).status;
+    if (status === 401 || status === 403) {
+      const message =
+        err instanceof Error
+          ? err.message
+          : String((err as { message?: unknown }).message ?? status);
+      return { status, message };
+    }
+  }
+  return null;
+}
+
+interface TickAuthProbe {
+  /** Deduplicated /api/users/current probe within one tick for HTTP 403 disambiguation. */
+  probe403?: Promise<{ status: number; message: string } | null>;
+}
+
+/**
+ * Galaxy returns HTTP 200 with a `null` JSON body when `/api/users/current` is called
+ * anonymously (e.g., an expired session cookie). Require an actual user identity object.
+ */
+function isAuthenticatedUserPayload(body: unknown): boolean {
+  if (!body || typeof body !== "object" || Array.isArray(body)) return false;
+  const rec = body as Record<string, unknown>;
+  return (
+    (typeof rec.id === "string" && rec.id.length > 0) ||
+    (typeof rec.username === "string" && rec.username.length > 0) ||
+    (typeof rec.email === "string" && rec.email.length > 0)
+  );
+}
+
+async function probeCurrentUserAuth(
+  tickAuth: TickAuthProbe,
+): Promise<{ status: number; message: string } | null> {
+  if (!tickAuth.probe403) {
+    tickAuth.probe403 = (async () => {
+      try {
+        const user = await galaxyGet<unknown>("/users/current");
+        if (!isAuthenticatedUserPayload(user)) {
+          return {
+            status: 401,
+            message: "Galaxy /api/users/current returned unauthenticated user",
+          };
+        }
+        return null;
+      } catch (err) {
+        return extractHttpAuthError(err);
+      }
+    })();
+  }
+  return tickAuth.probe403;
+}
+
+/**
+ * Classify a 401/403 observed while polling.
+ * - HTTP 401 is credential-level immediately.
+ * - HTTP 403 runs one lightweight GET /api/users/current probe so a single
+ *   inaccessible resource does not pause polling for sibling jobs.
+ * Fenced against `requestCreds` captured before the failing request went out so
+ * a stale 401/403 from old credentials never pauses newly switched credentials.
+ * Returns true if polling is now auth-blocked for this tick.
+ */
+async function recordAuthFailure(
+  candidate: { status: number; message: string },
+  requestCreds: { url: string; apiKey: string } | null,
+  current: () => boolean,
+  run: TickRun,
+  tickAuth: TickAuthProbe,
+): Promise<boolean> {
+  if (!requestCreds) return false;
+  const cfgBeforeProbe = getGalaxyConfig();
+  if (!cfgBeforeProbe || !credsMatch(requestCreds, cfgBeforeProbe)) return false;
+
+  let confirmed: { status: number; message: string } | null = candidate;
+  if (candidate.status === 403) {
+    confirmed = await probeCurrentUserAuth(tickAuth);
+    if (!confirmed) return false;
+  }
+
+  // Fence again after the async 403 probe in case credentials switched mid-probe.
+  const latestCfg = getGalaxyConfig();
+  if (!latestCfg || !credsMatch(requestCreds, latestCfg)) return false;
+
+  const nowMs = Date.now();
+  if (authBlocked && credsMatch(authBlocked.creds, latestCfg)) {
+    authBlocked.status = confirmed.status;
+    authBlocked.message = confirmed.message;
+    authBlocked.lastProbeAtMs = nowMs;
+  } else {
+    authBlocked = {
+      status: confirmed.status,
+      message: confirmed.message,
+      creds: { url: latestCfg.url, apiKey: latestCfg.apiKey },
+      blockedAtMs: nowMs,
+      lastProbeAtMs: nowMs,
+      notified: false,
+    };
+  }
+
+  if (!authBlocked.notified && current()) {
+    authBlocked.notified = true;
+    notifySafely(
+      `⚠️ Galaxy authentication failed (HTTP ${authBlocked.status}) -- background polling is paused until credentials are updated (re-checking automatically every 5 min).`,
+      "warning",
+    );
+  }
+
+  run.authError = { status: authBlocked.status, message: authBlocked.message };
+  return true;
+}
 
 let timer: ReturnType<typeof setInterval> | null = null;
 /**
@@ -127,11 +286,18 @@ export interface TickResult {
   openSubmissions: number;
   /** The follow-up turn for those transitions, when any of them warrants one. */
   resumePrompt?: string;
+  /** Auth error observed while polling or assembling the wake-up dossier (HTTP 401/403). */
+  authError?: { status: number; message: string };
+  /** Early-fail alerts delivered on this tick (mapped cohorts and mid-flight failing workflows). */
+  earlyFailAlerts?: EarlyFailAlert[];
 }
 
 interface TickRun {
   recordKey: string | null;
   transitions: TerminalEvent[];
+  resumePrompt?: string;
+  authError?: { status: number; message: string };
+  earlyFailAlerts?: EarlyFailAlert[];
 }
 
 /** Surface a toast to the shell when a background invocation finishes. */
@@ -215,6 +381,8 @@ interface PollResultEntry {
   newStatus?: string;
   lastPolledAt?: string;
   autoAction?: string;
+  httpStatus?: number;
+  authError?: boolean;
 }
 
 /**
@@ -242,6 +410,7 @@ function logTransition(nbPath: string, payload: Record<string, unknown>): void {
  * Reset per session in startGalaxyPoller.
  */
 const announcedFailing = new Set<string>();
+const announcedEarlyFail = new Set<string>();
 
 /** A block the poller has seen in flight in the notebook this session. */
 interface TrackedBlock {
@@ -352,6 +521,8 @@ async function reportMissingBlocks(
   nbPath: string,
   content: string,
   current: () => boolean,
+  run: TickRun,
+  tickAuth: TickAuthProbe,
 ): Promise<void> {
   if (trackedActive.size === 0) return;
   const present = new Set<string>();
@@ -366,10 +537,16 @@ async function reportMissingBlocks(
   if (!getGalaxyConfig()) return;
 
   for (const [key, block] of missing) {
+    const requestCreds = getGalaxyConfig();
+    if (!requestCreds) return;
     let result: { live: boolean; state?: string };
     try {
       result = await isStillLive(block);
     } catch (err) {
+      const auth = extractHttpAuthError(err);
+      if (auth && (await recordAuthFailure(auth, requestCreds, current, run, tickAuth))) {
+        return;
+      }
       // Galaxy briefly unreachable. Stay tracked and ask again next tick; one
       // unreachable id must not cost the others their check. A few attempts in,
       // stop asking -- the answer isn't coming.
@@ -481,18 +658,30 @@ function hasInProgressInvocations(content: string): boolean {
  * still running, so an idle notebook costs nothing beyond the scan the
  * invocation path already does.
  */
-async function tickJobs(nbPath: string, content: string, current: () => boolean): Promise<void> {
+async function tickJobs(
+  nbPath: string,
+  content: string,
+  current: () => boolean,
+  run: TickRun,
+  tickAuth: TickAuthProbe,
+): Promise<void> {
   const pending = findJobBlocks(content).filter((j) => j.status === "in_progress");
   if (pending.length === 0) return;
   const currentServer = getGalaxyConfig()?.url;
   if (!currentServer) return;
 
   for (const job of pending) {
+    const requestCreds = getGalaxyConfig();
+    if (!requestCreds) return;
     let state: string | undefined;
     try {
       state = (await galaxyGetJobDetails(job.jobId)).state;
     } catch (err) {
-      // One unreachable job must not stop the others, or kill the timer.
+      const auth = extractHttpAuthError(err);
+      if (auth && (await recordAuthFailure(auth, requestCreds, current, run, tickAuth))) {
+        return;
+      }
+      // One unreachable job (or per-resource 403) must not stop sibling jobs or kill the timer.
       console.error(`[galaxy-poller] job ${job.jobId} poll failed:`, err);
       continue;
     }
@@ -524,6 +713,18 @@ async function tickJobs(nbPath: string, content: string, current: () => boolean)
     const status = jobStatusFromGalaxyState(state);
     const polledAt = new Date().toISOString();
     const label = job.label || job.toolId || job.jobId;
+    let closedCohortId: string | undefined;
+    if (job.attemptId) {
+      const latestBeforeReserve = (await readNotebookOrNull(nbPath)) ?? content;
+      const otherActiveInCohort = findJobBlocks(latestBeforeReserve).some(
+        (j) =>
+          j.attemptId === job.attemptId &&
+          j.jobId !== job.jobId &&
+          j.status === "in_progress" &&
+          sameGalaxyServer(j.galaxyServerUrl, currentServer),
+      );
+      if (!otherActiveInCohort) closedCohortId = job.attemptId;
+    }
     // Reserved before the block moves, so a crash between the write and the follow-up leaves
     // something for the next tick to find; confirmed only once the write shows it moved.
     const event = await reserve({
@@ -537,6 +738,7 @@ async function tickJobs(nbPath: string, content: string, current: () => boolean)
       notebookAnchor: job.notebookAnchor,
       detail: state,
       key: terminalEventKey("job", job.jobId, status),
+      ...(closedCohortId ? { closedCohortId } : {}),
     });
     if (!event) continue;
     let persisted: { written: boolean; priorStatus?: JobYaml["status"] };
@@ -614,8 +816,9 @@ async function settle(event: TerminalEventInput, how: "confirm" | "void"): Promi
  * Settle what a tick that died left reserved, against what the record now says. The block shows
  * the reserved status: the write landed and nobody announced it, so confirm. Still in flight: the
  * write never happened; leave it for this tick's poll to reuse. Anything else -- gone, or ended
- * some other way -- voids it. A mid-flight failure can't be read off the block, so it is voided
- * and this tick reports it afresh.
+ * some other way -- voids it. Mid-flight failure alerts ("failing" / "early_fail") stay on an
+ * in-flight block, so they are confirmed while the underlying invocation or cohort is still in
+ * progress and voided once it has gone terminal or vanished.
  */
 async function settleLeftovers(nbPath: string, content: string): Promise<void> {
   let leftovers: TerminalEvent[];
@@ -632,9 +835,24 @@ async function settleLeftovers(nbPath: string, content: string): Promise<void> {
       ? findJobBlocks(content).find((j) => j.jobId === event.id)?.status
       : findInvocationBlocks(content).find((b) => b.invocationId === event.id)?.status;
   for (const event of leftovers) {
+    if (event.outcome === "early_fail") {
+      // Mapped-cohort early_fail is keyed by attemptId; confirm while the cohort still has
+      // active jobs, void once all jobs in the cohort are terminal or gone.
+      const cohortActive = findJobBlocks(content).some(
+        (j) => j.attemptId === event.id && j.status === "in_progress",
+      );
+      await settle(event, cohortActive ? "confirm" : "void");
+      continue;
+    }
     const status = statusOf(event);
+    if (event.outcome === "failing") {
+      // Mid-flight invocation failure: confirm if still running so an undelivered crash
+      // reservation is recovered cleanly once; void if the invocation is already terminal/gone.
+      await settle(event, status === "in_progress" ? "confirm" : "void");
+      continue;
+    }
     if (status === "in_progress" && event.to !== "in_progress") continue;
-    const landed = status === event.to && event.outcome !== "failing";
+    const landed = status === event.to;
     await settle(event, landed ? "confirm" : "void");
     if (landed) {
       logTransition(nbPath, {
@@ -649,9 +867,13 @@ async function settleLeftovers(nbPath: string, content: string): Promise<void> {
   }
 }
 
-/** What a follow-up turn is for: a run that finished or failed, or a workflow failing mid-flight. */
+/** What a follow-up turn is for: a run that finished or failed, or a mid-flight failure alert. */
 function followsUp(event: TerminalEvent): boolean {
-  return isResumableOutcome(event.outcome) || event.outcome === "failing";
+  return (
+    isResumableOutcome(event.outcome) ||
+    event.outcome === "failing" ||
+    event.outcome === "early_fail"
+  );
 }
 
 function asFollowUp(event: TerminalEvent): GalaxyFollowUp {
@@ -762,9 +984,17 @@ async function tickResult(run: TickRun): Promise<TickResult> {
     inProgress: 0,
     pendingEnrichment: 0,
     openSubmissions: 0,
+    ...(run.authError ? { authError: run.authError } : {}),
+    ...(run.earlyFailAlerts && run.earlyFailAlerts.length > 0
+      ? { earlyFailAlerts: run.earlyFailAlerts }
+      : {}),
   };
-  const followUps = run.transitions.filter(followsUp).map(asFollowUp);
-  if (followUps.length > 0) result.resumePrompt = buildResumePrompt(followUps);
+  if (run.resumePrompt !== undefined) {
+    result.resumePrompt = run.resumePrompt;
+  } else {
+    const followUps = run.transitions.filter(followsUp).map(asFollowUp);
+    if (followUps.length > 0) result.resumePrompt = buildResumePrompt(followUps);
+  }
   if (!run.recordKey) return result;
   // What can't be read counts as still open, so a caller waiting for quiet doesn't stop on a fault.
   try {
@@ -813,7 +1043,60 @@ async function runTick(options: PollOptions): Promise<TickRun> {
         (tickNotebook !== null && getNotebookPath() === tickNotebook);
   // Returned by reference, so the early returns below still carry what the finally delivers.
   const run: TickRun = { recordKey: tickNotebook, transitions: [] };
+  const tickAuth: TickAuthProbe = {};
+  const earlyFailByEventKey = new Map<string, EarlyFailAlert>();
+  let authSkippedTick = false;
   try {
+    // Credential-level auth pause: skip rapid 15s polling while credentials are unchanged,
+    // clear immediately when getGalaxyConfig() changes, and run one slow re-probe every 5 min.
+    if (authBlocked) {
+      const cfg = getGalaxyConfig();
+      if (!cfg || !credsMatch(authBlocked.creds, cfg)) {
+        authBlocked = null;
+      } else {
+        const nowMs = Date.now();
+        if (nowMs - authBlocked.lastProbeAtMs < AUTH_REPROBE_MS) {
+          run.authError = { status: authBlocked.status, message: authBlocked.message };
+          authSkippedTick = true;
+          return run;
+        }
+        const probeCreds = { url: cfg.url, apiKey: cfg.apiKey };
+        authBlocked.lastProbeAtMs = nowMs;
+        try {
+          const user = await galaxyGet<unknown>("/users/current");
+          const afterProbe = getGalaxyConfig();
+          if (!afterProbe || !credsMatch(probeCreds, afterProbe)) {
+            authBlocked = null;
+          } else if (!isAuthenticatedUserPayload(user)) {
+            authBlocked.status = 401;
+            authBlocked.message = "Galaxy /api/users/current returned unauthenticated user";
+            run.authError = { status: authBlocked.status, message: authBlocked.message };
+            authSkippedTick = true;
+            return run;
+          } else {
+            authBlocked = null;
+          }
+        } catch (probeErr) {
+          const afterProbe = getGalaxyConfig();
+          if (!afterProbe || !credsMatch(probeCreds, afterProbe)) {
+            authBlocked = null;
+          } else {
+            const probeAuth = extractHttpAuthError(probeErr);
+            if (probeAuth && authBlocked) {
+              authBlocked.status = probeAuth.status;
+              authBlocked.message = probeAuth.message;
+            }
+            run.authError = {
+              status: authBlocked?.status ?? 401,
+              message: authBlocked?.message ?? "Galaxy authentication failed",
+            };
+            authSkippedTick = true;
+            return run;
+          }
+        }
+      }
+    }
+
     if (options.recover && tickNotebook) {
       try {
         await recoverSubmissions(tickNotebook);
@@ -848,25 +1131,59 @@ async function runTick(options: PollOptions): Promise<TickRun> {
       // it -- same silencing, one level up. An unreadable-but-present notebook
       // is a transient we say nothing about; an absent one is not.
       if (tickNotebook && !(await statNotebook(tickNotebook)) && current()) {
-        await reportMissingBlocks(tickNotebook, "", current);
+        await reportMissingBlocks(tickNotebook, "", current, run, tickAuth);
       }
       return run;
     }
     if (tickNotebook) await settleLeftovers(tickNotebook, content);
     if (current()) {
       trackActiveBlocks(content);
-      if (tickNotebook) await reportMissingBlocks(tickNotebook, content, current);
+      if (tickNotebook) await reportMissingBlocks(tickNotebook, content, current, run, tickAuth);
     }
+    if (run.authError) return run;
 
     // Tool runs are tracked separately from workflow invocations and are the
     // only thing advancing in a session that never invoked a workflow (#413).
-    if (tickNotebook) await tickJobs(tickNotebook, content, current);
+    if (tickNotebook) {
+      await tickJobs(tickNotebook, content, current, run, tickAuth);
+      if (run.authError) return run;
+
+      // Mapped-collection early-fail watchdog: inspect the updated job blocks strictly by
+      // authoritative (server, history, attemptId) cohort identity, scoped to the active server.
+      const currentServer = getGalaxyConfig()?.url;
+      if (currentServer) {
+        const afterJobsContent = (await readNotebookOrNull(tickNotebook)) ?? content;
+        const sameServerJobs = findJobBlocks(afterJobsContent).filter((j) =>
+          sameGalaxyServer(j.galaxyServerUrl, currentServer),
+        );
+        const cohortAlerts = detectJobCohortEarlyFailures(sameServerJobs);
+        for (const alert of cohortAlerts) {
+          const key = terminalEventKey("job", alert.id, "early_fail");
+          earlyFailByEventKey.set(key, alert);
+          const event: TerminalEventInput = {
+            recordKey: tickNotebook,
+            kind: "job",
+            id: alert.id,
+            from: "in_progress",
+            to: "in_progress",
+            outcome: "early_fail",
+            label: alert.label,
+            ...(alert.notebookAnchor ? { notebookAnchor: alert.notebookAnchor } : {}),
+            detail: `${alert.failedCount} of ${alert.totalCount} mapped job(s) failed, ${alert.activeCount} still running`,
+            key,
+          };
+          const reserved = await reserve(event);
+          if (reserved) await settle(reserved, "confirm");
+        }
+      }
+    }
 
     // Cheap path when nothing's in-flight: scan and return.
     if (!tickNotebook || !hasInProgressInvocations(content)) {
       return run;
     }
-    if (!getGalaxyConfig()) {
+    const invCreds = getGalaxyConfig();
+    if (!invCreds) {
       // Credentials disappeared (user disconnected mid-session). Skip
       // this tick; if creds come back the next tick picks up.
       return run;
@@ -887,7 +1204,43 @@ async function runTick(options: PollOptions): Promise<TickRun> {
     if (Array.isArray(results)) {
       const willResume = followUpsOn();
       for (const r of results) {
+        if (r.authError && (r.httpStatus === 401 || r.httpStatus === 403)) {
+          const blocked = await recordAuthFailure(
+            {
+              status: r.httpStatus,
+              message: r.autoAction ?? `Galaxy API ${r.httpStatus}`,
+            },
+            invCreds,
+            current,
+            run,
+            tickAuth,
+          );
+          if (blocked) break;
+        }
         const label = r.label || r.notebookAnchor || r.invocationId;
+        if (r.autoAction === "failing") {
+          const totalJobs =
+            (r.jobSummary?.ok ?? 0) +
+            (r.jobSummary?.running ?? 0) +
+            (r.jobSummary?.queued ?? 0) +
+            (r.jobSummary?.error ?? 0) +
+            (r.jobSummary?.other ?? 0);
+          const enriched = enrichInvocationFailingAlert({
+            invocationId: r.invocationId,
+            label,
+            notebookAnchor: r.notebookAnchor,
+            failedCount: r.jobSummary?.error ?? 0,
+            activeCount: r.activeJobs ?? 0,
+            completedCount: r.jobSummary?.ok ?? 0,
+            totalCount: totalJobs,
+          });
+          if (enriched) {
+            earlyFailByEventKey.set(
+              terminalEventKey("invocation", r.invocationId, "failing"),
+              enriched,
+            );
+          }
+        }
         // A row for what the block's status actually became, and only when it
         // became something else: `autoAction` survives the check's own blanking
         // only for a transition that landed on disk, and a mid-flight failure
@@ -942,12 +1295,22 @@ async function runTick(options: PollOptions): Promise<TickRun> {
     // record, so a transition a dead tick persisted but never announced goes
     // out with this one. A tick whose session switched to another record
     // leaves them there for the next tick on this one.
-    if (tickNotebook && current()) run.transitions = await deliverEvents(tickNotebook);
+    // Hold pending follow-ups when auth failed on this tick so we never wake the agent
+    // without a dossier into a session that cannot reach Galaxy.
+    if (!authSkippedTick && !run.authError && tickNotebook && current()) {
+      run.transitions = await deliverEvents(
+        tickNotebook,
+        run,
+        earlyFailByEventKey,
+        current,
+        tickAuth,
+      );
+    }
     // The count paces the bound record's reconcile; an unshown record's tick runs no capture hook.
-    if (options.recordKey === undefined || current()) tickCount++;
+    if (!authSkippedTick && (options.recordKey === undefined || current())) tickCount++;
     // Reconcile and enrichment read whichever record is bound when they run, so a tick whose
     // session moved to another record leaves them to that session's own ticks.
-    if (captureHook && current()) {
+    if (!authSkippedTick && !run.authError && captureHook && current()) {
       const wait = !!(options.awaitEnrichment || options.reconcile);
       try {
         const hook = captureHook(tickCount, { reconcile: !!options.reconcile, wait });
@@ -972,7 +1335,13 @@ async function runTick(options: PollOptions): Promise<TickRun> {
  * so reopening it later delivers them then.) Under the
  * worker the durable watch delivers them and marks them itself, so they are only returned.
  */
-async function deliverEvents(tickNotebook: string): Promise<TerminalEvent[]> {
+async function deliverEvents(
+  tickNotebook: string,
+  run: TickRun,
+  earlyFailByEventKey: Map<string, EarlyFailAlert>,
+  current: () => boolean,
+  tickAuth: TickAuthProbe,
+): Promise<TerminalEvent[]> {
   const ledger = submissionLedger();
   let events: TerminalEvent[];
   try {
@@ -981,12 +1350,127 @@ async function deliverEvents(tickNotebook: string): Promise<TerminalEvent[]> {
     console.error("[galaxy-poller] undelivered events not read:", err);
     return [];
   }
-  if (events.length === 0 || underWorker()) return events;
-  const followUps = events.filter(followsUp).map(asFollowUp);
-  const deliver = resume;
-  if (deliver && followUps.length > 0 && getNotebookPath() === tickNotebook) {
+  if (events.length === 0) return events;
+
+  for (const event of events) {
+    if (event.outcome === "early_fail" && current() && !announcedEarlyFail.has(event.key)) {
+      announcedEarlyFail.add(event.key);
+      const willResume = followUpsOn();
+      notifySafely(
+        `⚠️ Galaxy: "${event.label}" -- ${event.detail ?? "mapped cohort failing mid-flight"}${willResume ? " -- failure recorded." : " -- automatic follow-up disabled."}`,
+        "warning",
+      );
+    }
+  }
+
+  // Re-derive earlyFail alert context for recovered events (e.g. after a restart) whose
+  // metadata was not populated during this tick's poll loops.
+  const needsAlertBackfill = events.some(
+    (e) =>
+      (e.outcome === "early_fail" || e.outcome === "failing") && !earlyFailByEventKey.has(e.key),
+  );
+  if (needsAlertBackfill) {
+    const nbContent = await readNotebookOrNull(tickNotebook);
+    if (nbContent !== null) {
+      const currentServer = getGalaxyConfig()?.url;
+      const cohortJobs = currentServer
+        ? findJobBlocks(nbContent).filter((j) => sameGalaxyServer(j.galaxyServerUrl, currentServer))
+        : findJobBlocks(nbContent);
+      const alertsByAttempt = new Map(
+        detectJobCohortEarlyFailures(cohortJobs).map((a) => [a.id, a]),
+      );
+      const invsById = new Map(findInvocationBlocks(nbContent).map((b) => [b.invocationId, b]));
+
+      for (const event of events) {
+        if (earlyFailByEventKey.has(event.key)) continue;
+        if (event.outcome === "early_fail" && event.kind === "job") {
+          const alert = alertsByAttempt.get(event.id);
+          if (alert) earlyFailByEventKey.set(event.key, alert);
+        } else if (event.outcome === "failing" && event.kind === "invocation") {
+          const inv = invsById.get(event.id);
+          const detailMatch = event.detail?.match(/(\d+)\s+job\(s\)\s+failed,\s+(\d+)\s+still/i);
+          const failedCount = Math.max(
+            inv?.failedJobs ?? 0,
+            detailMatch ? Number(detailMatch[1]) : 0,
+            1,
+          );
+          const completedCount = inv?.completedJobs ?? 0;
+          const activeFromDetail = detailMatch ? Number(detailMatch[2]) : 0;
+          const activeFromTotals =
+            inv?.totalJobs !== undefined
+              ? Math.max(0, inv.totalJobs - completedCount - failedCount)
+              : 0;
+          const activeCount = inv?.totalJobs !== undefined ? activeFromTotals : activeFromDetail;
+          const totalCount = Math.max(
+            inv?.totalJobs ?? 0,
+            completedCount + failedCount + activeCount,
+          );
+          const enriched = enrichInvocationFailingAlert({
+            invocationId: event.id,
+            label: inv?.label || event.label,
+            notebookAnchor: inv?.notebookAnchor || event.notebookAnchor,
+            failedCount,
+            activeCount,
+            completedCount,
+            totalCount,
+          });
+          if (enriched) earlyFailByEventKey.set(event.key, enriched);
+        }
+      }
+    }
+  }
+
+  const deliveredAlerts: EarlyFailAlert[] = [];
+  const followUps = events.filter(followsUp).map((event) => {
+    const followUp = asFollowUp(event);
+    const alert = earlyFailByEventKey.get(event.key);
+    if (alert) {
+      followUp.earlyFail = alert;
+      deliveredAlerts.push(alert);
+    }
+    return followUp;
+  });
+  if (deliveredAlerts.length > 0) run.earlyFailAlerts = deliveredAlerts;
+
+  // Assemble ONE bounded batch dossier before delivery and share the immutable
+  // resumePrompt across Desktop deliverEvents and Browser tickResult (zero double-fetch).
+  if (followUps.length > 0 && followUpsOn()) {
+    const dossierCreds = getGalaxyConfig();
     try {
-      deliver(buildResumePrompt(followUps));
+      const assembled = await assembleWakeUpDossierBatch(followUps);
+      if (assembled.authError) {
+        const blocked = await recordAuthFailure(
+          assembled.authError,
+          dossierCreds,
+          current,
+          run,
+          tickAuth,
+        );
+        if (blocked) {
+          // Hold these confirmed events in the ledger until auth recovers.
+          run.resumePrompt = undefined;
+          run.earlyFailAlerts = undefined;
+          return [];
+        }
+      }
+      run.resumePrompt = buildResumePrompt(followUps, assembled.batch);
+    } catch (err) {
+      console.error("[galaxy-poller] wake-up dossier assembly failed:", err);
+      run.resumePrompt = buildResumePrompt(followUps);
+    }
+  }
+  // Re-verify session ownership after async dossier assembly: if the session switched to
+  // another notebook mid-assembly, leave these events undelivered for that record's next tick.
+  if (!current() || getNotebookPath() !== tickNotebook) {
+    run.resumePrompt = undefined;
+    run.earlyFailAlerts = undefined;
+    return [];
+  }
+  if (underWorker()) return events;
+  const deliver = resume;
+  if (deliver && followUps.length > 0) {
+    try {
+      deliver(run.resumePrompt ?? buildResumePrompt(followUps));
     } catch (err) {
       console.error("[galaxy-poller] auto-resume send failed:", err);
     }
@@ -1013,7 +1497,9 @@ export function startGalaxyPoller(notifyFn?: PollerNotify, resumeFn?: PollerResu
   // watch is the one deliverer, since a follow-up queued here dies with a reload.
   resume = underWorker() ? null : (resumeFn ?? null);
   announcedFailing.clear();
+  announcedEarlyFail.clear();
   trackedActive.clear();
+  authBlocked = null;
   // The watch is the worker's only clock: no interval, and no tick until it asks.
   if (underWorker()) return;
   // Idempotent: a brain restart triggers a new session_start without
