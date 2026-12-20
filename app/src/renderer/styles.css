@@ -1269,6 +1269,10 @@ body.platform-darwin #files-title {
   margin-bottom: 8px;
 }
 
+.message.assistant {
+  overflow-wrap: break-word;
+}
+
 .message.assistant p:last-child {
   margin-bottom: 0;
 }
