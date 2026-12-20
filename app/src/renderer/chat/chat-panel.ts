@@ -52,58 +52,73 @@ export class ChatPanel {
   // cards instead of all collapsing to one block pushed at message end.
   private pendingSegment = "";
   private copyBtn: HTMLElement;
+  /** Aborts every listener the panel adds. */
+  private readonly attached = new AbortController();
 
   constructor(container: HTMLElement) {
     this.container = container;
     this.copyBtn = this.initCopyButton();
+    const { signal } = this.attached;
 
-    this.container.addEventListener("copy", (e) => {
-      const sel = window.getSelection();
-      if (!sel || sel.rangeCount === 0) return;
-      const frag = sel.getRangeAt(0).cloneContents();
-      const tmp = document.createElement("div");
-      tmp.appendChild(frag);
-      const md = fragmentToMarkdown(tmp);
-      e.preventDefault();
-      e.clipboardData!.setData("text/plain", md);
-    });
+    this.container.addEventListener(
+      "copy",
+      (e) => {
+        const sel = window.getSelection();
+        if (!sel || sel.rangeCount === 0) return;
+        const frag = sel.getRangeAt(0).cloneContents();
+        const tmp = document.createElement("div");
+        tmp.appendChild(frag);
+        const md = fragmentToMarkdown(tmp);
+        e.preventDefault();
+        e.clipboardData!.setData("text/plain", md);
+      },
+      { signal },
+    );
 
-    this.container.addEventListener("scroll", () => {
-      const { scrollTop, scrollHeight, clientHeight } = this.container;
-      this.scrollLocked =
-        scrollHeight - scrollTop - clientHeight < 40 ||
-        (this.scrollLocked && scrollTop >= this.pinnedTop);
-    });
+    this.container.addEventListener(
+      "scroll",
+      () => {
+        const { scrollTop, scrollHeight, clientHeight } = this.container;
+        this.scrollLocked =
+          scrollHeight - scrollTop - clientHeight < 40 ||
+          (this.scrollLocked && scrollTop >= this.pinnedTop);
+      },
+      { signal },
+    );
 
-    this.container.addEventListener("click", (e) => {
-      const target = e.target as HTMLElement | null;
-      if (!target) return;
-      const btn = target.closest<HTMLButtonElement>(
-        ".plan-draft-approve,.plan-draft-edit,.plan-draft-reject",
-      );
-      if (!btn) return;
-      const card = btn.closest<HTMLElement>(".plan-draft-card");
-      const body = card?.dataset.planDraftBody ?? "";
-      let action: "approve" | "edit" | "reject" = "approve";
-      if (btn.classList.contains("plan-draft-edit")) action = "edit";
-      else if (btn.classList.contains("plan-draft-reject")) action = "reject";
-      if (action !== "edit" && card) {
-        card.classList.add(action === "approve" ? "approved" : "rejected");
-        card
-          .querySelectorAll<HTMLButtonElement>(
-            ".plan-draft-approve,.plan-draft-edit,.plan-draft-reject",
-          )
-          .forEach((b) => {
-            b.disabled = true;
-          });
-      }
-      this.container.dispatchEvent(
-        new CustomEvent("plan-draft-action", {
-          detail: { action, body },
-          bubbles: true,
-        }),
-      );
-    });
+    this.container.addEventListener(
+      "click",
+      (e) => {
+        const target = e.target as HTMLElement | null;
+        if (!target) return;
+        const btn = target.closest<HTMLButtonElement>(
+          ".plan-draft-approve,.plan-draft-edit,.plan-draft-reject",
+        );
+        if (!btn) return;
+        const card = btn.closest<HTMLElement>(".plan-draft-card");
+        const body = card?.dataset.planDraftBody ?? "";
+        let action: "approve" | "edit" | "reject" = "approve";
+        if (btn.classList.contains("plan-draft-edit")) action = "edit";
+        else if (btn.classList.contains("plan-draft-reject")) action = "reject";
+        if (action !== "edit" && card) {
+          card.classList.add(action === "approve" ? "approved" : "rejected");
+          card
+            .querySelectorAll<HTMLButtonElement>(
+              ".plan-draft-approve,.plan-draft-edit,.plan-draft-reject",
+            )
+            .forEach((b) => {
+              b.disabled = true;
+            });
+        }
+        this.container.dispatchEvent(
+          new CustomEvent("plan-draft-action", {
+            detail: { action, body },
+            bubbles: true,
+          }),
+        );
+      },
+      { signal },
+    );
   }
 
   /**
@@ -481,7 +496,14 @@ export class ChatPanel {
     return historyToMarkdown(this.history);
   }
 
+  /** Removes the copy button and every listener the panel added. */
+  dispose(): void {
+    this.attached.abort();
+    this.copyBtn.remove();
+  }
+
   private initCopyButton(): HTMLElement {
+    const { signal } = this.attached;
     const COPY_LABEL = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg> Copy`;
     const btn = document.createElement("button");
     btn.className = "chat-copy-btn";
@@ -517,22 +539,34 @@ export class ChatPanel {
 
     btn.addEventListener("mousedown", (e) => e.preventDefault()); // keep selection alive on button click
 
-    document.addEventListener("mousedown", (e) => {
-      // contains() so clicking the button's inner <svg> (a child) still counts
-      // as the button -- otherwise the icon hit hides it before the copy fires.
-      if (!btn.contains(e.target as Node)) {
+    document.addEventListener(
+      "mousedown",
+      (e) => {
+        // contains() so clicking the button's inner <svg> (a child) still counts
+        // as the button -- otherwise the icon hit hides it before the copy fires.
+        if (!btn.contains(e.target as Node)) {
+          btn.hidden = true;
+          mouseIsDown = true;
+          dismissal.suppress(currentSignature());
+        }
+      },
+      { signal },
+    );
+    document.addEventListener(
+      "mouseup",
+      () => {
+        mouseIsDown = false;
+        updateBtn();
+      },
+      { signal },
+    );
+    window.addEventListener(
+      "blur",
+      () => {
         btn.hidden = true;
-        mouseIsDown = true;
-        dismissal.suppress(currentSignature());
-      }
-    });
-    document.addEventListener("mouseup", () => {
-      mouseIsDown = false;
-      updateBtn();
-    });
-    window.addEventListener("blur", () => {
-      btn.hidden = true;
-    });
+      },
+      { signal },
+    );
 
     btn.addEventListener("click", () => {
       const sel = window.getSelection();
@@ -581,37 +615,49 @@ export class ChatPanel {
     // Cmd/Ctrl+C: the constructor's copy listener fills the clipboard. Keep the
     // selection (users often copy and keep going) but dismiss the button for
     // it, the same way a click elsewhere does, until the selection changes.
-    this.container.addEventListener("copy", () => {
-      btn.hidden = true;
-      dismissal.suppress(currentSignature());
-    });
+    this.container.addEventListener(
+      "copy",
+      () => {
+        btn.hidden = true;
+        dismissal.suppress(currentSignature());
+      },
+      { signal },
+    );
 
     // Keyboard selection (Shift+arrow, Ctrl+A, etc.) — selectionchange is safe
     // here because there's no mousedown race.
-    document.addEventListener("selectionchange", () => {
-      const sig = currentSignature();
-      if (sig === null) selectionEpoch++;
-      dismissal.noteSelectionChange(sig);
-      if (mouseIsDown) return;
-      updateBtn();
-    });
+    document.addEventListener(
+      "selectionchange",
+      () => {
+        const sig = currentSignature();
+        if (sig === null) selectionEpoch++;
+        dismissal.noteSelectionChange(sig);
+        if (mouseIsDown) return;
+        updateBtn();
+      },
+      { signal },
+    );
 
     // The button is position:fixed at the selection's viewport coords, but the
     // chat re-renders and autoscrolls during streaming. Without re-validating on
     // scroll the button stays frozen where the selection used to be, stranded in
     // the middle of the pane (#299). Re-running updateBtn repositions it to track
     // the selection, or hides it once the selection scrolls away / is gone.
-    this.container.addEventListener("scroll", () => updateBtn());
+    this.container.addEventListener("scroll", () => updateBtn(), { signal });
 
     // A guaranteed dismiss: Escape clears the selection and hides the button.
     // Scoped to when the button is showing so it never disturbs selections
     // elsewhere (e.g. in an input).
-    document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !btn.hidden) {
-        btn.hidden = true;
-        window.getSelection()?.removeAllRanges();
-      }
-    });
+    document.addEventListener(
+      "keydown",
+      (e) => {
+        if (e.key === "Escape" && !btn.hidden) {
+          btn.hidden = true;
+          window.getSelection()?.removeAllRanges();
+        }
+      },
+      { signal },
+    );
 
     const updateBtn = () => {
       const sel = window.getSelection();

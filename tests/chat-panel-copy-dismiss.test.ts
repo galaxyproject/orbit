@@ -356,3 +356,42 @@ describe("copy button stylesheet (#534)", () => {
     }
   });
 });
+
+describe("a disposed panel", () => {
+  it("removes its copy button and stops listening to document events", () => {
+    const { container, btn } = setup();
+    const before = new Set(document.querySelectorAll(".chat-copy-btn"));
+    const panel = new ChatPanel(container);
+    const own = [...document.querySelectorAll<HTMLButtonElement>(".chat-copy-btn")].find(
+      (b) => !before.has(b),
+    )!;
+    panel.dispose();
+    expect(own.isConnected).toBe(false);
+
+    currentSelection = makeSelection(container, "after the panel went");
+    selectionchange();
+    expect(own.hidden).toBe(true);
+    expect(btn.hidden).toBe(false);
+  });
+
+  it("stops handling copies and plan-draft clicks on its container", () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const panel = new ChatPanel(container);
+    container.innerHTML =
+      '<div class="plan-draft-card" data-plan-draft-body="plan"><button class="plan-draft-approve"></button></div>';
+    const actions = vi.fn();
+    container.addEventListener("plan-draft-action", actions);
+    panel.dispose();
+
+    currentSelection = makeSelection(container, "copied after the panel went");
+    const copy = new Event("copy", { bubbles: true, cancelable: true });
+    Object.defineProperty(copy, "clipboardData", { value: { setData: vi.fn() } });
+    container.dispatchEvent(copy);
+    expect(copy.defaultPrevented).toBe(false);
+
+    container.querySelector<HTMLButtonElement>(".plan-draft-approve")!.click();
+    expect(actions).not.toHaveBeenCalled();
+    expect(container.querySelector(".plan-draft-card")!.classList.contains("approved")).toBe(false);
+  });
+});
