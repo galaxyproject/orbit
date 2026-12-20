@@ -4,7 +4,8 @@
 
 @import url("./assets/fonts/fonts.css");
 
-:root {
+:root,
+[data-theme] {
   color-scheme: dark;
 
   /* Galaxy brand palette */
@@ -95,7 +96,7 @@
   --footer-highlight-text: var(--galaxy-dark);
 }
 
-:root[data-theme="light"] {
+[data-theme="light"] {
   color-scheme: light;
 
   --masthead: #25537b;
@@ -390,11 +391,11 @@ body.platform-darwin #whatsnew-banner a {
 }
 
 /* Collapsed artifact pane: chat takes full width */
-body.artifact-collapsed #artifact-pane,
-body.artifact-collapsed #divider {
+.artifact-collapsed #artifact-pane,
+.artifact-collapsed #divider {
   display: none;
 }
-body.artifact-collapsed #chat-pane {
+.artifact-collapsed #chat-pane {
   flex: 1 1 100%;
 }
 
@@ -2224,7 +2225,7 @@ body.platform-darwin #files-title {
   opacity: 0.85;
 }
 
-:root[data-theme="light"] #send-btn {
+[data-theme="light"] #send-btn {
   background: #ffffff;
   color: var(--galaxy-primary);
   border-color: var(--accent);
