@@ -114,6 +114,12 @@ export interface OrbitConfig {
     /** Register the experimental team_dispatch tool and its prompt guidance. */
     teamDispatch?: boolean;
     /**
+     * Show What's Happening: the line above the chat input, the lines under
+     * each message, and its view in the Activity tab. Off by default, when the
+     * Activity tab shows just the shell.
+     */
+    whatsHappening?: boolean;
+    /**
      * Hand a finished Galaxy run back to the agent automatically instead of
      * only toasting the user. On by default; false (or LOOM_AUTO_RESUME=0)
      * disables automatic verification and investigation turns.

@@ -67,6 +67,11 @@ import type { ProviderAuthCaps } from "../../../shared/provider-auth-caps.js";
 import { splitApprovalPrompt } from "../../../shared/approval-prompt.js";
 import { openReleaseWithFallback, clearReleaseFallback } from "./update-banner.js";
 import { createModalClaim } from "./ext-modal-claim.js";
+import { galaxyArtifactUrl } from "../../../shared/galaxy-artifact-links.js";
+import { createOrbitNarration, type OrbitNarration } from "./whats-happening-orbit.js";
+import { createChatLines } from "./whats-happening-chat.js";
+import { mountWhatsHappeningList } from "./whats-happening-activity.js";
+import type { GalaxyLinkBuilder } from "./whats-happening/views/parts.js";
 
 declare global {
   interface Window {
@@ -93,6 +98,12 @@ void window.orbit.getConfig().then((cfg: Record<string, unknown>) => {
   // local-exec affordances. Distinct class from web's remote-mode on purpose.
   if ((cfg as { localShellAvailable?: boolean })?.localShellAvailable === false) {
     document.body.classList.add("remote-desktop");
+  }
+  // What's Happening is off unless the config opts in (experiments.whatsHappening).
+  if (
+    (cfg as { experiments?: { whatsHappening?: unknown } })?.experiments?.whatsHappening === true
+  ) {
+    startWhatsHappening();
   }
 });
 
@@ -140,6 +151,58 @@ const modelIndicatorNameEl = document.getElementById("model-indicator-name")!;
 
 const chat = new ChatPanel(messagesEl);
 const artifacts = new ArtifactPanel();
+// What's Happening: what Orbit is doing in Galaxy, narrated from its events.
+// Behind experiments.whatsHappening while it settles: none of it exists until
+// config:get says it's on, so every use below is optional.
+let whatsHappening: OrbitNarration | undefined;
+// The connected Galaxy server (set in refreshGalaxyStatus). Links use the server
+// the work ran on; work with none recorded (a rebuilt session) gets no links.
+// The browser shell has no Galaxy status, so there it draws names without links.
+let whatsHappeningServer: string | null = null;
+const whatsHappeningLink: GalaxyLinkBuilder = (ref) =>
+  ref.server ? (galaxyArtifactUrl(ref.server, ref.kind, ref.id) ?? undefined) : undefined;
+
+/** Builds What's Happening: the narration, the chat's lines and the Activity list. */
+function startWhatsHappening(): void {
+  const narration = createOrbitNarration({
+    readFile: (path, opts) => window.orbit.readFile(path, opts),
+    galaxyServer: () => whatsHappeningServer,
+    describeModelError: (message) =>
+      humanizeAgentError(message, {
+        contextWindow: knownContextWindowFor(currentProvider, currentModel),
+      }).text,
+  });
+  const lines = createChatLines(
+    narration,
+    document.getElementById("whats-happening-dock")!,
+    whatsHappeningLink,
+    // "N more running" above the input opens the full list in Activity, and a
+    // line's "View in Activity" opens it at that message's card.
+    (groupId) => {
+      artifacts.selectTab("activity");
+      artifacts.selectActivityView("whats-happening");
+      if (groupId) void list.showCard(groupId);
+    },
+  );
+  chat.setUserMessageHook(lines.hook);
+  const list = mountWhatsHappeningList(
+    artifacts.getWhatsHappeningContainer(),
+    narration,
+    whatsHappeningLink,
+    lines,
+  );
+  artifacts.showWhatsHappening();
+  whatsHappening = narration;
+}
+// What's Happening's one-click answers to a wait ("Approve", "Continue") are
+// sent the way a typed message is (queued while Orbit is mid-turn), leaving
+// whatever the user is typing alone.
+document.addEventListener("wh-action", (event) => {
+  const command = (event as CustomEvent<{ command?: string }>).detail?.command;
+  if (command) {
+    queueOrDispatch(command);
+  }
+});
 // Guarded, and every use below is optional: this runs during module evaluation,
 // ahead of the chat, files, Galaxy and IPC wiring, so an exception here would
 // replace the whole window with a blank page rather than one broken tab.
@@ -768,6 +831,7 @@ async function refreshGalaxyStatus(): Promise<void> {
   // A newer refresh started while we awaited -- let it win.
   if (seq !== galaxyStatusSeq) return;
   chat.setGalaxyServerUrl(connected ? url : null);
+  whatsHappeningServer = connected ? url : null;
 
   if (connected && url) {
     galaxyStatus.classList.add("status-dot-connected");
@@ -1690,6 +1754,7 @@ function resetUiForFreshContext(opts: { clearPersistedCost?: boolean } = {}): vo
   notebookLoadSeq++;
   chat.clear();
   artifacts.clear();
+  whatsHappening?.reset();
   clearQueue();
   sessionUsage.input = 0;
   sessionUsage.output = 0;
@@ -1797,10 +1862,11 @@ window.orbit.onSessionHistory((history) => {
   if (history.length === 0) return;
   if (chat.hasContent()) return;
   chat.addInfoMessage("<i>— Resumed previous session —</i>");
+  void whatsHappening?.restore(history);
   let replayNum = 0;
   for (const seg of history) {
     if (seg.role === "user") {
-      chat.addReplayUserMessage(seg.text, ++replayNum);
+      chat.addReplayUserMessage(seg.text, ++replayNum, seg.timestamp?.toString());
       continue;
     }
     // Historical bare IDs must not be linked to today's possibly different server.
@@ -1999,21 +2065,24 @@ function submit(): void {
     return;
   }
 
-  // If the agent is mid-turn, queue the message and flush when agent_end fires.
-  // Purely local slash commands still run immediately; slash commands that
-  // prompt the agent must join the FIFO queue like any other LLM turn.
-  if (streaming && !isLocalSlashCommand(text)) {
-    enqueueMessage(text);
-    clearInput();
-    return;
-  }
-
-  dispatchSubmittedText(text);
+  queueOrDispatch(text);
   clearInput();
+}
+
+/**
+ * Sends text as the user's next message. If the agent is mid-turn, it is queued
+ * and flushed when agent_end fires. Purely local slash commands still run
+ * immediately; slash commands that prompt the agent join the FIFO queue like
+ * any other LLM turn.
+ */
+function queueOrDispatch(text: string): void {
+  if (streaming && !isLocalSlashCommand(text)) enqueueMessage(text);
+  else dispatchSubmittedText(text);
 }
 
 function dispatchSubmittedText(text: string): void {
   handledPromptPending = false;
+  whatsHappening?.onUserText(text);
   // Slash commands handled locally may run without an LLM round-trip. Commands
   // that do call the agent run here only after the current turn is idle.
   if (text.startsWith("/") && handleSlashCommand(text)) return;
@@ -2865,6 +2934,7 @@ window.orbit.onAgentEvent((event) => {
 
   // Feed the agent shell with interesting events
   feedShell(event);
+  whatsHappening?.onAgentEvent(event);
 
   switch (type) {
     case "response":
@@ -3269,6 +3339,7 @@ window.orbit.onUiRequest((request) => {
   if (method === "notify") {
     const message = (request as Record<string, unknown>).message as string | undefined;
     const notifyType = (request as Record<string, unknown>).notifyType as string | undefined;
+    whatsHappening?.onNotify(message);
     if (message) {
       const escaped = message.replace(/</g, "&lt;");
       // Preserve newlines + indentation for multi-line status/profile dumps.
