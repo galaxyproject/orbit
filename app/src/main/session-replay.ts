@@ -55,6 +55,47 @@ export function newestSessionFile(cwd: string): string | null {
   return files[0]?.path ?? null;
 }
 
+/**
+ * The biggest Galaxy result a replay keeps whole. Orbit spills a Galaxy
+ * response over 20 KiB and leaves the model a shorter preview, so every
+ * galaxy-ops envelope fits.
+ */
+export const MAX_GALAXY_RESULT_CHARS = 20 * 1024;
+
+/** The most of any other result a replay keeps (bash output, a file read): what the chat's tool cards show. */
+export const MAX_RESULT_CHARS = 2_000;
+
+/**
+ * Whether a result is a galaxy-ops envelope, the only kind What's Happening
+ * reads (as its core's envelopeOf does). It only reads one whole, so cutting
+ * one would lose it.
+ */
+function isGalaxyEnvelope(text: string): boolean {
+  if (text.length > MAX_GALAXY_RESULT_CHARS || !text.trimStart().startsWith("{")) return false;
+  try {
+    const value = JSON.parse(text) as { success?: unknown };
+    return typeof value?.success === "boolean";
+  } catch {
+    return false;
+  }
+}
+
+/** The most of any one string in a tool's arguments a replay keeps (a file written, a script run). */
+export const MAX_ARGUMENT_CHARS = 2_000;
+
+const cut = (text: string, max: number): string =>
+  text.length > max ? `${text.slice(0, max)}…` : text;
+
+/** The arguments with every long string cut short, keeping their shape for What's Happening to read. */
+function capArguments(value: unknown): unknown {
+  if (typeof value === "string") return cut(value, MAX_ARGUMENT_CHARS);
+  if (Array.isArray(value)) return value.map(capArguments);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, capArguments(v)]));
+  }
+  return value;
+}
+
 // The shell (Orbit) injects a synthetic "Session started. Current directory: ..."
 // user turn at session start. Don't replay it.
 function isBootstrapPrompt(text: string): boolean {
@@ -144,7 +185,7 @@ export function loadSessionHistory(
     for (const b of blocks) {
       if (b.type === "text") text += b.text ?? "";
       else if (b.type === "toolCall" && b.id && b.name) {
-        tools.push({ id: b.id, name: b.name, arguments: b.arguments });
+        tools.push({ id: b.id, name: b.name, arguments: capArguments(b.arguments) });
       }
     }
 
@@ -161,7 +202,7 @@ export function loadSessionHistory(
     for (const t of seg.tools) {
       const r = results.get(t.id);
       if (r) {
-        t.resultText = r.text;
+        t.resultText = isGalaxyEnvelope(r.text) ? r.text : cut(r.text, MAX_RESULT_CHARS);
         t.isError = r.isError;
         t.endedAt = r.endedAt;
         if (r.endedAt !== undefined && r.ms !== undefined) t.startedAt = r.endedAt - r.ms;
