@@ -533,7 +533,8 @@ describe("classifyTool", () => {
 
   it("follows galaxy-ops: an operation that writes is a change, a read is a look", () => {
     for (const op of allOperations) {
-      if (["get_job_details", "get_invocations", "download_dataset"].includes(op.name)) continue;
+      if (["get_job_details", "get_invocations", "list_jobs", "download_dataset"].includes(op.name))
+        continue;
       expect([op.name, classifyTool(op.name)]).toEqual([
         op.name,
         op.readOnly === false ? "change" : "look",

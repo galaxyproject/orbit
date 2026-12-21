@@ -226,7 +226,10 @@ const DOMAIN_WORDING: Record<OperationDomain, Wording> = {
   pages: ["Reading your Galaxy page", "Read your Galaxy page"],
 };
 
-/** Wording for Galaxy tools outside galaxy-ops' registry, by name. */
+/**
+ * Wording for Galaxy tools by name: tools outside galaxy-ops' registry, and
+ * ones in it that its domain's wording says less well (`list_jobs`).
+ */
 const NAME_WORDING: [RegExp, Wording][] = [
   [/^(list_jobs|invocation_check)/, ["Checking on your jobs", "Checked on your jobs"]],
   [/^get_job_logs$/, ["Reading a job's log", "Read a job's log"]],
@@ -239,9 +242,9 @@ function wordingFor(toolName: string): Wording | undefined {
   if (kind !== "look" && kind !== "wait") return undefined;
   const { name, galaxy } = normalizeToolName(toolName);
   const op = OPERATIONS.get(name);
-  if (op) return DOMAIN_WORDING[op.domain];
-  if (!galaxy) return undefined;
-  return NAME_WORDING.find(([pattern]) => pattern.test(name))?.[1];
+  // Wording by name comes first, so it still wins when galaxy-ops adds the tool.
+  const byName = galaxy ? NAME_WORDING.find(([pattern]) => pattern.test(name))?.[1] : undefined;
+  return byName ?? (op ? DOMAIN_WORDING[op.domain] : undefined);
 }
 
 /**
