@@ -24,6 +24,12 @@ export interface PiAdapterState {
   modelError?: string;
   /** The user stopped the assistant's reply (pi's `stopReason: "aborted"`), said when the group ends. */
   stopped?: boolean;
+  /**
+   * The run ended on a model error, but pi may still carry on (compacting after
+   * a context overflow, then continuing): the group's end, held until pi says
+   * whether it does (`compaction_end`) or the run is over (`agent_settled`).
+   */
+  heldEnd?: { at: number; error: string };
 }
 
 export const PI_ADAPTER_START: PiAdapterState = { runs: 0, groupId: "run-0", retrying: false };
@@ -88,23 +94,45 @@ export function fromPiEvent(
   if (type === "agent_start") {
     // A retry after a model error carries on in the same group.
     if (state.retrying) return { state: { ...state, retrying: false }, events: [] };
-    const { messageId: _previous, ...rest } = state;
+    const held = endHeld(state);
+    const { messageId: _previous, ...rest } = held.state;
     const runs = state.runs + 1;
     const next = { ...rest, runs, groupId: `run-${runs}` };
-    return { state: next, events: [{ kind: "group-start", groupId: next.groupId, at }] };
+    return {
+      state: next,
+      events: [...held.events, { kind: "group-start", groupId: next.groupId, at }],
+    };
   }
 
   if (type === "agent_end") {
     // pi will try again: the group isn't over.
     if (event.willRetry === true) return { state: { ...state, retrying: true }, events: [] };
     const { modelError, stopped, ...rest } = state;
+    // Ended on a model error: pi may yet compact and carry on, so the end waits.
+    if (modelError && !stopped)
+      return { state: { ...rest, heldEnd: { at, error: modelError } }, events: [] };
     return { state: rest, events: [groupEnd(groupId, at, { error: modelError, stopped })] };
   }
 
+  if (type === "compaction_end" && event.willRetry === true && state.heldEnd) {
+    // Compacted after a context overflow, and the run carries on in the same group.
+    const { heldEnd: _carriesOn, ...rest } = state;
+    return { state: { ...rest, retrying: true }, events: [] };
+  }
+
   if (type === "agent_settled") {
-    // The run is over, retries included. A group still waiting on a retry ends
-    // here: stopped if the user stopped it (a cancelled retry, say).
+    // The run is over, retries and compaction included. A group still waiting on
+    // either ends here: stopped if the user stopped it (a cancelled retry, say).
     const aborted = event.aborted === true;
+    if (state.heldEnd) {
+      const { heldEnd, ...rest } = state;
+      return {
+        state: rest,
+        events: [
+          groupEnd(groupId, heldEnd.at, aborted ? { stopped: true } : { error: heldEnd.error }),
+        ],
+      };
+    }
     if (state.retrying) {
       const { modelError, ...rest } = state;
       const error = modelError ?? "The model kept failing, so Orbit stopped retrying";
@@ -119,8 +147,9 @@ export function fromPiEvent(
   if (type === "error") {
     // The runtime itself failed; the group stops, with whatever it said.
     const said = typeof event.message === "string" && event.message.trim() ? event.message : "";
+    const { heldEnd: _replaced, ...rest } = state;
     return {
-      state,
+      state: rest,
       events: [groupEnd(groupId, at, { error: said || "Stopped by an error that gave no reason" })],
     };
   }
@@ -192,6 +221,13 @@ function groupEnd(
     ...(how.error ? { error: how.error } : {}),
     ...(how.stopped ? { stopped: true } : {}),
   };
+}
+
+/** Ends a group whose end was held (see `heldEnd`), when pi moves on without saying. */
+function endHeld(state: PiAdapterState): PiAdapterStep {
+  if (!state.heldEnd) return { state, events: [] };
+  const { heldEnd, ...rest } = state;
+  return { state: rest, events: [groupEnd(state.groupId, heldEnd.at, { error: heldEnd.error })] };
 }
 
 /**

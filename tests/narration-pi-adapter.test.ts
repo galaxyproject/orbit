@@ -61,6 +61,7 @@ describe("pi adapter", () => {
         { type: "agent_start" },
         errorReply,
         { type: "agent_end", willRetry: false },
+        { type: "agent_settled", aborted: false },
       ],
       { describeModelError: (m) => `Too long: ${m}` },
     );
@@ -115,6 +116,54 @@ describe("pi adapter", () => {
       at: 5000,
       error: "overloaded",
     });
+  });
+
+  it("keeps a run that pi compacts after a context overflow and carries on in its group", () => {
+    const { events } = run([
+      { type: "agent_start" },
+      userMessage("Trim the reads"),
+      {
+        type: "message_end",
+        message: { role: "assistant", stopReason: "error", errorMessage: "context overflow" },
+      },
+      { type: "agent_end", willRetry: false },
+      { type: "compaction_start", reason: "overflow" },
+      { type: "compaction_end", reason: "overflow", aborted: false, willRetry: true },
+      { type: "agent_start" },
+      { type: "message_end", message: { role: "assistant", stopReason: "stop" } },
+      { type: "agent_end", willRetry: false },
+      { type: "agent_settled", aborted: false },
+    ]);
+    expect(events.filter((e) => "kind" in e && e.kind.startsWith("group-"))).toEqual([
+      { kind: "group-start", groupId: "run-1", at: 1000 },
+      expect.objectContaining({ kind: "group-message", groupId: "run-1", text: "Trim the reads" }),
+      { kind: "group-end", groupId: "run-1", at: 9000 },
+    ]);
+    const state = events.reduce<NarrationState>(advance, EMPTY_STATE);
+    expect(state.groups).toHaveLength(1);
+    expect(state.groups[0]).toMatchObject({ status: "done" });
+  });
+
+  it("ends a run that failed on a model error once pi settles, or moves on to the next run", () => {
+    const failing = [
+      { type: "agent_start" },
+      {
+        type: "message_end",
+        message: { role: "assistant", stopReason: "error", errorMessage: "bad request" },
+      },
+      { type: "agent_end", willRetry: false },
+    ];
+    expect(run([...failing, { type: "agent_settled", aborted: false }]).events.at(-1)).toEqual({
+      kind: "group-end",
+      groupId: "run-1",
+      at: 3000,
+      error: "bad request",
+    });
+    // Without agent_settled, the next run still ends it first.
+    expect(run([...failing, { type: "agent_start" }]).events.slice(1)).toEqual([
+      { kind: "group-end", groupId: "run-1", at: 3000, error: "bad request" },
+      { kind: "group-start", groupId: "run-2", at: 4000 },
+    ]);
   });
 
   it("drops a model error once a later reply in the run goes through", () => {
