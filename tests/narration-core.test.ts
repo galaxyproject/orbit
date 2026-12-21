@@ -146,6 +146,27 @@ describe("normalizeToolName", () => {
     expect(normalizeToolName("edit")).toEqual({ name: "edit", galaxy: false });
     expect(normalizeToolName("loom_propose")).toEqual({ name: "loom_propose", galaxy: false });
   });
+
+  it("strips any MCP server name, since the user picks it", () => {
+    expect(normalizeToolName("mcp__galaxy_prod__run_tool")).toEqual({
+      name: "run_tool",
+      galaxy: true,
+    });
+    expect(normalizeToolName("mcp__galaxy__prod__get_histories")).toEqual({
+      name: "get_histories",
+      galaxy: true,
+    });
+    expect(normalizeToolName("mcp__usegalaxy__galaxy_run_tool")).toEqual({
+      name: "run_tool",
+      galaxy: true,
+    });
+    // Another server's tool only counts when it is a galaxy-ops operation.
+    expect(normalizeToolName("mcp__bio__run_tool")).toEqual({ name: "run_tool", galaxy: true });
+    expect(normalizeToolName("mcp__github__create_issue")).toEqual({
+      name: "create_issue",
+      galaxy: false,
+    });
+  });
 });
 
 describe("describeToolCall", () => {

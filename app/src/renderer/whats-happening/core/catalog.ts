@@ -20,7 +20,8 @@ import {
 import { galaxyRef } from "./refs.js";
 import type { GalaxyRef, GalaxyRefKind, NameMemory, ToolKind } from "./types.js";
 
-const GALAXY_PREFIXES = ["mcp__galaxy__", "galaxy_"];
+// Greedy, like shared/galaxy-destructive.js: a server name may hold `__`, an op name never does.
+const MCP_PREFIX = /^mcp__([A-Za-z0-9_-]+)__/;
 
 const OPERATIONS: ReadonlyMap<string, AnyOperation> = new Map(
   allOperations.map((op) => [op.name, op]),
@@ -39,10 +40,19 @@ export interface NormalizedToolName {
 }
 
 export function normalizeToolName(toolName: string): NormalizedToolName {
-  for (const prefix of GALAXY_PREFIXES) {
-    if (toolName.startsWith(prefix)) return { name: toolName.slice(prefix.length), galaxy: true };
+  const mcp = MCP_PREFIX.exec(toolName);
+  if (mcp) {
+    const name = toolName.slice(mcp[0].length).replace(/^galaxy_/, "");
+    // The user names the MCP server, so `galaxy_prod` or `usegalaxy` counts as Galaxy too.
+    return { name, galaxy: /galaxy/i.test(mcp[1]) || isKnown(name) };
   }
-  return { name: toolName, galaxy: OPERATIONS.has(toolName) || toolName in KIND_OVERRIDES };
+  if (toolName.startsWith("galaxy_"))
+    return { name: toolName.slice("galaxy_".length), galaxy: true };
+  return { name: toolName, galaxy: isKnown(toolName) };
+}
+
+function isKnown(name: string): boolean {
+  return OPERATIONS.has(name) || name in KIND_OVERRIDES;
 }
 
 /**
