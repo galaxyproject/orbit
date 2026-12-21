@@ -171,13 +171,14 @@ const whatsHappeningChat = createChatLines(
   },
 );
 chat.setUserMessageHook(whatsHappeningChat.hook);
-// What's Happening's one-click answers to a wait ("Approve", "Continue") go
-// through the chat input, as if typed, so they run exactly as typed ones do.
+// What's Happening's one-click answers to a wait ("Approve", "Continue") are
+// sent the way a typed message is (queued while Orbit is mid-turn), leaving
+// whatever the user is typing alone.
 document.addEventListener("wh-action", (event) => {
   const command = (event as CustomEvent<{ command?: string }>).detail?.command;
-  if (!command) return;
-  inputEl.value = command;
-  submit();
+  if (command) {
+    queueOrDispatch(command);
+  }
 });
 const whatsHappeningList = mountWhatsHappeningList(
   artifacts.getWhatsHappeningContainer(),
@@ -2047,17 +2048,19 @@ function submit(): void {
     return;
   }
 
-  // If the agent is mid-turn, queue the message and flush when agent_end fires.
-  // Purely local slash commands still run immediately; slash commands that
-  // prompt the agent must join the FIFO queue like any other LLM turn.
-  if (streaming && !isLocalSlashCommand(text)) {
-    enqueueMessage(text);
-    clearInput();
-    return;
-  }
-
-  dispatchSubmittedText(text);
+  queueOrDispatch(text);
   clearInput();
+}
+
+/**
+ * Sends text as the user's next message. If the agent is mid-turn, it is queued
+ * and flushed when agent_end fires. Purely local slash commands still run
+ * immediately; slash commands that prompt the agent join the FIFO queue like
+ * any other LLM turn.
+ */
+function queueOrDispatch(text: string): void {
+  if (streaming && !isLocalSlashCommand(text)) enqueueMessage(text);
+  else dispatchSubmittedText(text);
 }
 
 function dispatchSubmittedText(text: string): void {
