@@ -275,7 +275,7 @@ describe("What's Happening's Orbit wiring", () => {
     expect(n.state.groups).toHaveLength(3);
   });
 
-  it("forgets everything for a fresh session, and starts its work over", async () => {
+  it("forgets everything for a fresh session, and starts its work over under new ids", async () => {
     const n = narration();
     n.onAgentEvent({ type: "agent_start" });
     n.onAgentEvent(asked("Upload my reads", 1));
@@ -289,10 +289,11 @@ describe("What's Happening's Orbit wiring", () => {
     expect(currentActivity(n.state)).toEqual([]);
     expect(seen).toEqual([n.state]);
 
-    // The new session's work starts from the first group, and a resume can rebuild it.
+    // The new session's work gets an id the old session never used, so nothing
+    // remembered by id (an open card) carries over; a resume can rebuild it.
     n.onAgentEvent({ type: "agent_start" });
     n.onAgentEvent(asked("How many histories?", 2));
-    expect(n.state.groups.map((g) => g.id)).toEqual(["run-1"]);
+    expect(n.state.groups.map((g) => g.id)).toEqual(["run-2"]);
     n.reset();
     await n.restore([{ role: "user", text: "Upload my reads", timestamp: 1 }]);
     expect(n.state.groups).toHaveLength(1);

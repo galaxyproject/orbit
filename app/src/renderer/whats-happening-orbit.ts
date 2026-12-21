@@ -292,7 +292,8 @@ export function createOrbitNarration(host: OrbitNarrationHost): OrbitNarration {
 
   function reset(): void {
     state = EMPTY_STATE;
-    pi = PI_ADAPTER_START;
+    // Run ids keep counting, so a new session's run-1 never takes on an old run-1's open card.
+    pi = { ...PI_ADAPTER_START, runs: pi.runs };
     seenJobRows.clear();
     sentProgress.clear();
     finalProgress.clear();
