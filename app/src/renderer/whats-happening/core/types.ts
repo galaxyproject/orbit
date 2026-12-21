@@ -148,7 +148,15 @@ export type LifecycleEvent =
       title?: string;
     }
   | { kind: "model"; at: number; activity: "thinking" | "writing" | "tool-call"; groupId: string }
-  | { kind: "group-end"; at: number; error?: string; groupId: string }
+  | {
+      kind: "group-end";
+      at: number;
+      /** What stopped the group, when an error did. */
+      error?: string;
+      /** The user stopped it. */
+      stopped?: boolean;
+      groupId: string;
+    }
   | {
       kind: "galaxy-finished";
       at: number;

@@ -300,7 +300,10 @@ function inlineLine(
     return `⏳ ${running.title}${label ? ` · "${label}"` : ""}${jobs} · ${took} so far`;
   }
   if (main.status === "stopped") {
-    return `❌ Stopped after ${took}${main.error ? `: ${shorten(main.error, 120)}` : ""}`;
+    // No error: the user stopped it.
+    return main.error
+      ? `❌ Stopped after ${took}: ${shorten(main.error, 120)}`
+      : `⏹ You stopped it after ${took}`;
   }
   const summary = summaryLine(main, followUps, ctx);
   const done = anyFailed(all) ? `⚠️ Done with failures in ${took}` : `✅ Done in ${took}`;

@@ -284,9 +284,10 @@ export function cardBody(
   `;
 }
 
-/** Why a group stopped: one line, with the whole error on demand. */
+/** Why a group stopped: one line, with the whole error on demand; with no error, the user stopped it. */
 function stoppedLine(group: NarrationGroup, ctx: DrawContext): TemplateResult | typeof nothing {
   if (group.status !== "stopped") return nothing;
+  if (!group.error) return html`<div class="reason">You stopped it</div>`;
   return reason("Stopped", group.error, group.error, `error:${group.id}`, ctx);
 }
 

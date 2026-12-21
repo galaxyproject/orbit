@@ -157,8 +157,14 @@ export function advance(state: NarrationState, event: NarrationEvent): Narration
       );
     case "group-end":
       return updateActive(state, event.groupId, (g) =>
-        event.error
-          ? { ...g, status: "stopped", now: null, endedAt: event.at, error: event.error }
+        event.error || event.stopped
+          ? {
+              ...g,
+              status: "stopped",
+              now: null,
+              endedAt: event.at,
+              ...(event.error ? { error: event.error } : {}),
+            }
           : close(g, event.at),
       );
     case "awaiting-user": {

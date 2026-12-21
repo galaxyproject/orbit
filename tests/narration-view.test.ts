@@ -672,6 +672,17 @@ describe("<whats-happening-inline>", () => {
     expect(line(await inline({ state: stopped, now: 2_000, userMessageId: "u1" }))).toBe(
       "❌ Stopped after 1s: model gone",
     );
+
+    // The user stopped it: said so on the line and the card, not as an error.
+    const halted = play([
+      ...asked("m1", "Trim", 0, "u1"),
+      { kind: "group-end", groupId: "m1", at: 1_000, stopped: true },
+    ]);
+    expect(line(await inline({ state: halted, now: 2_000, userMessageId: "u1" }))).toBe(
+      "⏹ You stopped it after 1s",
+    );
+    const card = await mount({ state: halted, now: 2_000 });
+    expect(card.shadowRoot!.querySelector(".reason")?.textContent).toBe("You stopped it");
   });
 
   it("follows a follow-up at work on the message's work, and counts it once done", async () => {

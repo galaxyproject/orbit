@@ -22,6 +22,8 @@ export interface PiAdapterState {
   retrying: boolean;
   /** A model error from the end of the assistant's reply, said when the group ends. */
   modelError?: string;
+  /** The user stopped the assistant's reply (pi's `stopReason: "aborted"`), said when the group ends. */
+  stopped?: boolean;
 }
 
 export const PI_ADAPTER_START: PiAdapterState = { runs: 0, groupId: "run-0", retrying: false };
@@ -95,11 +97,8 @@ export function fromPiEvent(
   if (type === "agent_end") {
     // pi will try again: the group isn't over.
     if (event.willRetry === true) return { state: { ...state, retrying: true }, events: [] };
-    const { modelError, ...rest } = state;
-    return {
-      state: rest,
-      events: [{ kind: "group-end", groupId, at, ...(modelError ? { error: modelError } : {}) }],
-    };
+    const { modelError, stopped, ...rest } = state;
+    return { state: rest, events: [groupEnd(groupId, at, { error: modelError, stopped })] };
   }
 
   if (type === "error") {
@@ -107,14 +106,7 @@ export function fromPiEvent(
     const said = typeof event.message === "string" && event.message.trim() ? event.message : "";
     return {
       state,
-      events: [
-        {
-          kind: "group-end",
-          groupId,
-          at,
-          error: said || "Stopped by an error that gave no reason",
-        },
-      ],
+      events: [groupEnd(groupId, at, { error: said || "Stopped by an error that gave no reason" })],
     };
   }
 
@@ -155,6 +147,8 @@ export function fromPiEvent(
   if (type === "message_end" && message?.role === "assistant") {
     // A model error ends the reply; it is said when the group ends.
     const ended = message as { stopReason?: string; errorMessage?: string };
+    // The user stopped it: the group ends as stopped, not done.
+    if (ended.stopReason === "aborted") return { state: { ...state, stopped: true }, events: [] };
     if (ended.stopReason === "error") {
       const raw = ended.errorMessage ?? "";
       const modelError = options.describeModelError?.(raw) || raw || "The model reported an error";
@@ -168,6 +162,21 @@ export function fromPiEvent(
   }
 
   return { state, events: [] };
+}
+
+/** A group's end: with the error that stopped it, or stopped by the user, or done. */
+function groupEnd(
+  groupId: string,
+  at: number,
+  how: { error?: string; stopped?: boolean } = {},
+): NarrationEvent {
+  return {
+    kind: "group-end",
+    groupId,
+    at,
+    ...(how.error ? { error: how.error } : {}),
+    ...(how.stopped ? { stopped: true } : {}),
+  };
 }
 
 /**

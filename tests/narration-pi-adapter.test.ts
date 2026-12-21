@@ -70,6 +70,20 @@ describe("pi adapter", () => {
     ]);
   });
 
+  it("ends a stopped reply's group as stopped, not done", () => {
+    const { events } = run([
+      { type: "agent_start" },
+      userMessage("Run fastp"),
+      { type: "message_end", message: { role: "assistant", stopReason: "aborted" } },
+      { type: "agent_end", willRetry: false },
+      { type: "agent_settled", aborted: true },
+    ]);
+    expect(events.at(-1)).toEqual({ kind: "group-end", groupId: "run-1", at: 4000, stopped: true });
+    const state = events.reduce<NarrationState>(advance, EMPTY_STATE);
+    expect(state.groups[0]).toMatchObject({ status: "stopped" });
+    expect(state.groups[0].error).toBeUndefined();
+  });
+
   it("drops a model error once a later reply in the run goes through", () => {
     const { events } = run([
       { type: "agent_start" },
