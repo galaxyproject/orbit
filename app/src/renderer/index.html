@@ -418,16 +418,17 @@
               </div>
               <div id="activity-shell-section">
                 <div class="activity-section-header">
-                  <span class="activity-view-toggle">
-                    <button class="active" data-activity-view="whats-happening">
-                      What's happening
-                    </button>
-                    <button data-activity-view="shell">Shell</button>
+                  <!-- Just "Shell" until What's Happening is turned on (its flag);
+                       then the "What's happening | Shell" toggle replaces it. -->
+                  <span id="activity-shell-title">Shell</span>
+                  <span class="activity-view-toggle hidden">
+                    <button data-activity-view="whats-happening">What's happening</button>
+                    <button class="active" data-activity-view="shell">Shell</button>
                   </span>
-                  <button id="agent-shell-clear" class="hidden" title="Clear shell">clear</button>
+                  <button id="agent-shell-clear" title="Clear shell">clear</button>
                 </div>
-                <div id="whats-happening-view"></div>
-                <div id="agent-shell-body" class="hidden"></div>
+                <div id="whats-happening-view" class="hidden"></div>
+                <div id="agent-shell-body"></div>
               </div>
               <div id="activity-proc-section">
                 <div class="activity-section-header">

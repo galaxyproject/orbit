@@ -68,7 +68,7 @@ import { splitApprovalPrompt } from "../../../shared/approval-prompt.js";
 import { openReleaseWithFallback, clearReleaseFallback } from "./update-banner.js";
 import { createModalClaim } from "./ext-modal-claim.js";
 import { galaxyArtifactUrl } from "../../../shared/galaxy-artifact-links.js";
-import { createOrbitNarration } from "./whats-happening-orbit.js";
+import { createOrbitNarration, type OrbitNarration } from "./whats-happening-orbit.js";
 import { createChatLines } from "./whats-happening-chat.js";
 import { mountWhatsHappeningList } from "./whats-happening-activity.js";
 import type { GalaxyLinkBuilder } from "./whats-happening/views/parts.js";
@@ -98,6 +98,12 @@ void window.orbit.getConfig().then((cfg: Record<string, unknown>) => {
   // local-exec affordances. Distinct class from web's remote-mode on purpose.
   if ((cfg as { localShellAvailable?: boolean })?.localShellAvailable === false) {
     document.body.classList.add("remote-desktop");
+  }
+  // What's Happening is off unless the config opts in (experiments.whatsHappening).
+  if (
+    (cfg as { experiments?: { whatsHappening?: unknown } })?.experiments?.whatsHappening === true
+  ) {
+    startWhatsHappening();
   }
 });
 
@@ -146,31 +152,46 @@ const modelIndicatorNameEl = document.getElementById("model-indicator-name")!;
 const chat = new ChatPanel(messagesEl);
 const artifacts = new ArtifactPanel();
 // What's Happening: what Orbit is doing in Galaxy, narrated from its events.
-const whatsHappening = createOrbitNarration({
-  readFile: (path, opts) => window.orbit.readFile(path, opts),
-  describeModelError: (message) =>
-    humanizeAgentError(message, {
-      contextWindow: knownContextWindowFor(currentProvider, currentModel),
-    }).text,
-});
+// Behind experiments.whatsHappening while it settles: none of it exists until
+// config:get says it's on, so every use below is optional.
+let whatsHappening: OrbitNarration | undefined;
 // Links into Galaxy, on the server the chat links to (set in refreshGalaxyStatus).
 // The browser shell has no Galaxy status, so there it draws names without links.
 let whatsHappeningServer: string | null = null;
 const whatsHappeningLink: GalaxyLinkBuilder = (ref) =>
   galaxyArtifactUrl(whatsHappeningServer, ref.kind, ref.id) ?? undefined;
-const whatsHappeningChat = createChatLines(
-  whatsHappening,
-  document.getElementById("whats-happening-dock")!,
-  whatsHappeningLink,
-  // "N more running" above the input opens the full list in Activity, and a
-  // line's "View in Activity" opens it at that message's card.
-  (groupId) => {
-    artifacts.selectTab("activity");
-    artifacts.selectActivityView("whats-happening");
-    if (groupId) void whatsHappeningList.showCard(groupId);
-  },
-);
-chat.setUserMessageHook(whatsHappeningChat.hook);
+
+/** Builds What's Happening: the narration, the chat's lines and the Activity list. */
+function startWhatsHappening(): void {
+  const narration = createOrbitNarration({
+    readFile: (path, opts) => window.orbit.readFile(path, opts),
+    describeModelError: (message) =>
+      humanizeAgentError(message, {
+        contextWindow: knownContextWindowFor(currentProvider, currentModel),
+      }).text,
+  });
+  const lines = createChatLines(
+    narration,
+    document.getElementById("whats-happening-dock")!,
+    whatsHappeningLink,
+    // "N more running" above the input opens the full list in Activity, and a
+    // line's "View in Activity" opens it at that message's card.
+    (groupId) => {
+      artifacts.selectTab("activity");
+      artifacts.selectActivityView("whats-happening");
+      if (groupId) void list.showCard(groupId);
+    },
+  );
+  chat.setUserMessageHook(lines.hook);
+  const list = mountWhatsHappeningList(
+    artifacts.getWhatsHappeningContainer(),
+    narration,
+    whatsHappeningLink,
+    lines,
+  );
+  artifacts.showWhatsHappening();
+  whatsHappening = narration;
+}
 // What's Happening's one-click answers to a wait ("Approve", "Continue") are
 // sent the way a typed message is (queued while Orbit is mid-turn), leaving
 // whatever the user is typing alone.
@@ -180,12 +201,6 @@ document.addEventListener("wh-action", (event) => {
     queueOrDispatch(command);
   }
 });
-const whatsHappeningList = mountWhatsHappeningList(
-  artifacts.getWhatsHappeningContainer(),
-  whatsHappening,
-  whatsHappeningLink,
-  whatsHappeningChat,
-);
 // Guarded, and every use below is optional: this runs during module evaluation,
 // ahead of the chat, files, Galaxy and IPC wiring, so an exception here would
 // replace the whole window with a blank page rather than one broken tab.
@@ -1737,7 +1752,7 @@ function resetUiForFreshContext(opts: { clearPersistedCost?: boolean } = {}): vo
   notebookLoadSeq++;
   chat.clear();
   artifacts.clear();
-  whatsHappening.reset();
+  whatsHappening?.reset();
   clearQueue();
   sessionUsage.input = 0;
   sessionUsage.output = 0;
@@ -1845,7 +1860,7 @@ window.orbit.onSessionHistory((history) => {
   if (history.length === 0) return;
   if (chat.hasContent()) return;
   chat.addInfoMessage("<i>— Resumed previous session —</i>");
-  void whatsHappening.restore(history);
+  void whatsHappening?.restore(history);
   let replayNum = 0;
   for (const seg of history) {
     if (seg.role === "user") {
@@ -2065,7 +2080,7 @@ function queueOrDispatch(text: string): void {
 
 function dispatchSubmittedText(text: string): void {
   handledPromptPending = false;
-  whatsHappening.onUserText(text);
+  whatsHappening?.onUserText(text);
   // Slash commands handled locally may run without an LLM round-trip. Commands
   // that do call the agent run here only after the current turn is idle.
   if (text.startsWith("/") && handleSlashCommand(text)) return;
@@ -2917,7 +2932,7 @@ window.orbit.onAgentEvent((event) => {
 
   // Feed the agent shell with interesting events
   feedShell(event);
-  whatsHappening.onAgentEvent(event);
+  whatsHappening?.onAgentEvent(event);
 
   switch (type) {
     case "response":
@@ -3322,7 +3337,7 @@ window.orbit.onUiRequest((request) => {
   if (method === "notify") {
     const message = (request as Record<string, unknown>).message as string | undefined;
     const notifyType = (request as Record<string, unknown>).notifyType as string | undefined;
-    whatsHappening.onNotify(message);
+    whatsHappening?.onNotify(message);
     if (message) {
       const escaped = message.replace(/</g, "&lt;");
       // Preserve newlines + indentation for multi-line status/profile dumps.

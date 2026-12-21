@@ -7,7 +7,9 @@ never blank while work is going on, a row for each change to their Galaxy
 waiting on them. It only tells the Galaxy interaction; the assistant's reply
 says the rest.
 
-In Orbit it shows in two places:
+In Orbit it is off by default for now. Turn it on with
+`"experiments": { "whatsHappening": true }` in `~/.orbit/config.json`. It then
+shows in two places:
 
 - **Under each chat message**: Every time a new message is sent by the user and
   subsequent actions are taken (such as Galaxy jobs being started, Orbit checks

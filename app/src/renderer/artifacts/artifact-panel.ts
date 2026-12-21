@@ -105,13 +105,6 @@ export class ArtifactPanel {
         this.selectActivityView(btn.dataset.activityView as ActivityView);
       });
     }
-    let remembered: string | null = null;
-    try {
-      remembered = localStorage.getItem(ACTIVITY_VIEW_KEY);
-    } catch {
-      // Storage unavailable: the default stands.
-    }
-    if (remembered === "shell") this.selectActivityView("shell", false);
 
     const fileTabClose = document.getElementById("file-tab-close");
     fileTabClose?.addEventListener("click", (e) => {
@@ -129,6 +122,23 @@ export class ArtifactPanel {
   /** Returns the Activity tab's What's Happening container so the narration view can mount its DOM. */
   getWhatsHappeningContainer(): HTMLElement {
     return document.getElementById("whats-happening-view")!;
+  }
+
+  /**
+   * Turns on What's Happening in the Activity tab (it starts as just the shell):
+   * the "What's happening | Shell" toggle, on the view last chosen, What's
+   * Happening if none.
+   */
+  showWhatsHappening(): void {
+    document.getElementById("activity-shell-title")?.classList.add("hidden");
+    document.querySelector(".activity-view-toggle")?.classList.remove("hidden");
+    let remembered: string | null = null;
+    try {
+      remembered = localStorage.getItem(ACTIVITY_VIEW_KEY);
+    } catch {
+      // Storage unavailable: the default stands.
+    }
+    this.selectActivityView(remembered === "shell" ? "shell" : "whats-happening", false);
   }
 
   /** Shows What's Happening or the shell in the Activity tab's top section, remembering the choice. */
