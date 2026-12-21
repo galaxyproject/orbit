@@ -135,6 +135,8 @@ export function producedRefs(toolName: string, result: unknown): GalaxyRef[] {
       return [
         ...refsOf("dataset", data.outputs),
         ...refsOf("collection", data.output_collections),
+        // A run mapped over a collection makes its collections here.
+        ...refsOf("collection", data.implicit_collections),
         ...refsOf("job", data.jobs),
       ];
     }

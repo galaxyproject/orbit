@@ -1117,6 +1117,23 @@ describe("step 7: what a result produced", () => {
     expect(producedRefs("invoke_workflow", ok([{ id: "i1" }, { id: "i2" }]))).toHaveLength(2);
   });
 
+  it("links the collections a run mapped over a collection made", () => {
+    const refs = producedRefs(
+      "run_tool",
+      ok({ outputs: [], implicit_collections: [{ id: "c2", hid: 50, name: "trimmed" }] }),
+    );
+    expect(refs).toEqual([
+      {
+        kind: "collection",
+        id: "c2",
+        label: "#50 trimmed",
+        hid: 50,
+        name: "trimmed",
+        role: "output",
+      },
+    ]);
+  });
+
   it("produces nothing for a failed call or a read", () => {
     expect(producedRefs("run_tool", { data: { outputs: [{ id: "d1" }] }, success: false })).toEqual(
       [],
