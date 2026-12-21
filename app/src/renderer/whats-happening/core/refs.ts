@@ -6,7 +6,7 @@ import type { GalaxyRef, GalaxyRefKind } from "./types.js";
 export function galaxyRef(
   kind: GalaxyRefKind,
   id: string,
-  extra: Pick<GalaxyRef, "hid" | "name" | "role"> = {},
+  extra: Pick<GalaxyRef, "hid" | "name" | "role" | "server"> = {},
 ): GalaxyRef {
   const label = [extra.hid === undefined ? "" : `#${extra.hid}`, extra.name ?? ""]
     .filter(Boolean)

@@ -46,6 +46,8 @@ export interface GalaxyRef {
   name?: string;
   /** Whether the call read this item or produced it. */
   role?: "input" | "output";
+  /** The Galaxy server the item is on, when the host said (see `group-start`). */
+  server?: string;
 }
 
 /**
@@ -125,6 +127,12 @@ export type LifecycleEvent =
       kind: "group-start";
       at: number;
       groupId: string;
+      /**
+       * The Galaxy server the group's work goes to, for links that still point
+       * there after the user connects elsewhere. Every ref the group records
+       * carries it. Left out when the host can't say (e.g. rebuilding an old session).
+       */
+      server?: string;
     }
   | {
       /**
@@ -283,6 +291,8 @@ export interface NarrationGroup {
   messages: readonly GroupMessage[];
   /** True when the harness started the group itself. */
   followUp: boolean;
+  /** The Galaxy server its work goes to, when the host said (see `group-start`). */
+  server?: string;
   /** For a follow-up: the Galaxy jobs or workflow invocations it is about, as the harness named them. */
   about?: readonly GalaxyRunRef[];
   /** For a follow-up: the groups that started that Galaxy work, or asked the request it answers. */

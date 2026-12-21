@@ -14,9 +14,10 @@ import {
 } from "../app/src/renderer/whats-happening/core/narrator.js";
 
 /** A narration over fake Orbit files, its clock one second further on each call. */
-function narration(files: Record<string, string> = {}) {
+function narration(files: Record<string, string> = {}, extra: Partial<OrbitNarrationHost> = {}) {
   let clock = 0;
   const host: OrbitNarrationHost = {
+    ...extra,
     readFile: async (path) =>
       path in files ? { ok: true, bytes: new TextEncoder().encode(files[path]) } : { ok: false },
     describeModelError: (message) => message,
@@ -297,6 +298,69 @@ describe("What's Happening's Orbit wiring", () => {
     n.reset();
     await n.restore([{ role: "user", text: "Upload my reads", timestamp: 1 }]);
     expect(n.state.groups).toHaveLength(1);
+  });
+
+  it("links live work to the server it ran on, and rebuilt work to none", async () => {
+    let server: string | null = "https://usegalaxy.org";
+    const n = narration({}, { galaxyServer: () => server });
+    const ranCat = (id: string) => [
+      {
+        type: "tool_execution_start",
+        toolCallId: id,
+        toolName: "run_tool",
+        args: { tool_id: "cat1" },
+      },
+      {
+        type: "tool_execution_end",
+        toolCallId: id,
+        toolName: "run_tool",
+        result: {
+          structuredContent: { success: true, message: "", data: { outputs: [{ id: `d-${id}` }] } },
+        },
+      },
+    ];
+    const servers = () =>
+      n.state.groups.map((g) => g.entries.flatMap((e) => e.galaxyRefs.map((r) => r.server)));
+    for (const e of [
+      { type: "agent_start" },
+      asked("Run cat", 1),
+      ...ranCat("a"),
+      { type: "agent_end" },
+    ]) {
+      n.onAgentEvent(e);
+    }
+    // A /connect later moves new work, not what's already there.
+    server = "https://usegalaxy.eu";
+    for (const e of [
+      { type: "agent_start" },
+      asked("Again", 2),
+      ...ranCat("b"),
+      { type: "agent_end" },
+    ]) {
+      n.onAgentEvent(e);
+    }
+    expect(servers()).toEqual([
+      ["https://usegalaxy.org", "https://usegalaxy.org"],
+      ["https://usegalaxy.eu", "https://usegalaxy.eu"],
+    ]);
+
+    n.reset();
+    await n.restore([
+      { role: "user", text: "Run cat", timestamp: 1 },
+      {
+        role: "assistant",
+        text: "",
+        tools: [
+          {
+            id: "c",
+            name: "run_tool",
+            arguments: { tool_id: "cat1" },
+            resultText: '{"success":true,"message":"","data":{"outputs":[{"id":"d-c"}]}}',
+          },
+        ],
+      },
+    ]);
+    expect(servers()).toEqual([[undefined, undefined]]);
   });
 
   it("keeps the label Orbit recorded a run under when it rebuilds a session", async () => {

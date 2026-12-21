@@ -1147,6 +1147,44 @@ describe("step 7: what a result produced", () => {
   });
 });
 
+describe("the Galaxy server a group's links point at", () => {
+  const run = (server?: string) =>
+    [
+      { kind: "group-start", groupId: "g", at: 0, ...(server ? { server } : {}) },
+      {
+        id: "t",
+        toolName: "run_tool",
+        phase: "start",
+        groupId: "g",
+        at: 1,
+        args: { history_id: "h1" },
+      },
+      {
+        id: "t",
+        toolName: "run_tool",
+        phase: "end",
+        groupId: "g",
+        at: 2,
+        result: { success: true, message: "", data: { outputs: [{ id: "d1" }] } },
+      },
+    ].reduce<NarrationState>((s, e) => advance(s, e as NarrationEvent), EMPTY_STATE);
+
+  it("stamps the group's server on every ref it records, read or made", () => {
+    const [group] = run("https://usegalaxy.org").groups;
+    expect(group.server).toBe("https://usegalaxy.org");
+    expect(group.entries[0].galaxyRefs.map((r) => [r.id, r.server])).toEqual([
+      ["h1", "https://usegalaxy.org"],
+      ["d1", "https://usegalaxy.org"],
+    ]);
+  });
+
+  it("leaves refs without a server when the host didn't say", () => {
+    const [group] = run().groups;
+    expect(group.server).toBeUndefined();
+    expect(group.entries[0].galaxyRefs.every((r) => r.server === undefined)).toBe(true);
+  });
+});
+
 describe("step 7: why a call failed", () => {
   it("pulls Galaxy's own err_msg out of a long failure message", () => {
     const message =

@@ -112,6 +112,7 @@ export function advance(state: NarrationState, event: NarrationEvent): Narration
         id: event.groupId,
         messages: [],
         followUp: false,
+        ...(event.server ? { server: event.server } : {}),
         status: "active",
         now: { text: "Reading your request…", since: event.at, waitingOn: "assistant" },
         entries: [],
@@ -248,6 +249,12 @@ export function advance(state: NarrationState, event: NarrationEvent): Narration
   }
 }
 
+/** The entry with every ref it records on its group's Galaxy server. */
+function onServer(entry: NarrationEntry, server: string): NarrationEntry {
+  if (entry.galaxyRefs.every((r) => r.server)) return entry;
+  return { ...entry, galaxyRefs: entry.galaxyRefs.map((r) => (r.server ? r : { ...r, server })) };
+}
+
 function advanceTool(state: NarrationState, event: ToolEvent): NarrationState {
   // A call's events go to its group, even once that group has ended (a late end).
   let base = state;
@@ -263,6 +270,7 @@ function advanceTool(state: NarrationState, event: ToolEvent): NarrationState {
     if (event.phase === "end") {
       entries = entries.map((e) => (e.id === event.id ? finishEntry(e, event) : e));
     }
+    if (g.server) entries = entries.map((e) => (e.id === event.id ? onServer(e, g.server!) : e));
     const entry = entries.find((e) => e.id === event.id);
     const stillRunning = lastOf(entries, (e) => e.status === "running" && !e.startedRuns);
     let now: NowLine | null = null;

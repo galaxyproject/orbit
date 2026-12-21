@@ -162,14 +162,19 @@ export function liveRuns(
   groups: readonly NarrationGroup[],
   ctx: DrawContext,
 ): TemplateResult | typeof nothing {
-  const runs = groups
-    .flatMap((g) => g.entries)
-    .filter((e) => e.status === "running")
-    .flatMap((e) => (e.startedRuns ?? []).filter((r) => r.kind === "invocation" && !runEnded(r)));
+  const runs = groups.flatMap((g) =>
+    g.entries
+      .filter((e) => e.status === "running")
+      .flatMap((e) => (e.startedRuns ?? []).filter((r) => r.kind === "invocation" && !runEnded(r)))
+      .map((run) => ({ run, server: g.server })),
+  );
   if (runs.length === 0) return nothing;
-  return html`${runs.map((run) => {
+  return html`${runs.map(({ run, server }) => {
     const p = run.progress;
-    const ref = galaxyRef("invocation", run.id, run.label ? { name: run.label } : {});
+    const ref = galaxyRef("invocation", run.id, {
+      ...(run.label ? { name: run.label } : {}),
+      ...(server ? { server } : {}),
+    });
     return html`<div class="live-run">
       ${chip(ref, ctx)}${
         p?.totalJobs

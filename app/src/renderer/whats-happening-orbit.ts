@@ -24,6 +24,8 @@ export interface OrbitNarrationHost {
   describeModelError: (message: string) => string;
   /** The current time; Date.now() unless a test sets it. */
   now?: () => number;
+  /** The Galaxy server Orbit is connected to now, if any; live work's links point there for good. */
+  galaxyServer?: () => string | null | undefined;
   /** How often to read Galaxy job states, in milliseconds; 0 turns it off. 15 seconds by default. */
   syncEveryMs?: number;
 }
@@ -165,7 +167,15 @@ export function createOrbitNarration(host: OrbitNarrationHost): OrbitNarration {
       describeModelError: host.describeModelError,
     });
     pi = step.state;
-    for (const narration of step.events) apply(narration);
+    // Live work is on today's server; a rebuilt session's isn't known, so restore leaves it out.
+    const server = host.galaxyServer?.() ?? undefined;
+    for (const narration of step.events) {
+      apply(
+        "kind" in narration && narration.kind === "group-start" && server
+          ? { ...narration, server }
+          : narration,
+      );
+    }
 
     const groupId = pi.groupId;
     const message = event.message as { role?: string } | undefined;

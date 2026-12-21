@@ -155,16 +155,18 @@ const artifacts = new ArtifactPanel();
 // Behind experiments.whatsHappening while it settles: none of it exists until
 // config:get says it's on, so every use below is optional.
 let whatsHappening: OrbitNarration | undefined;
-// Links into Galaxy, on the server the chat links to (set in refreshGalaxyStatus).
+// The connected Galaxy server (set in refreshGalaxyStatus). Links use the server
+// the work ran on; work with none recorded (a rebuilt session) gets no links.
 // The browser shell has no Galaxy status, so there it draws names without links.
 let whatsHappeningServer: string | null = null;
 const whatsHappeningLink: GalaxyLinkBuilder = (ref) =>
-  galaxyArtifactUrl(whatsHappeningServer, ref.kind, ref.id) ?? undefined;
+  ref.server ? (galaxyArtifactUrl(ref.server, ref.kind, ref.id) ?? undefined) : undefined;
 
 /** Builds What's Happening: the narration, the chat's lines and the Activity list. */
 function startWhatsHappening(): void {
   const narration = createOrbitNarration({
     readFile: (path, opts) => window.orbit.readFile(path, opts),
+    galaxyServer: () => whatsHappeningServer,
     describeModelError: (message) =>
       humanizeAgentError(message, {
         contextWindow: knownContextWindowFor(currentProvider, currentModel),
