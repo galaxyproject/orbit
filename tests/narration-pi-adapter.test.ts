@@ -84,6 +84,39 @@ describe("pi adapter", () => {
     expect(state.groups[0].error).toBeUndefined();
   });
 
+  it("ends the group when pi gives up on a retry without another agent_end", () => {
+    const retrying = [
+      { type: "agent_start" },
+      {
+        type: "message_end",
+        message: { role: "assistant", stopReason: "error", errorMessage: "overloaded" },
+      },
+      { type: "agent_end", willRetry: true },
+      { type: "auto_retry_start", attempt: 1, maxAttempts: 3, delayMs: 2000 },
+    ];
+    // The user stopped it while pi waited to retry.
+    const cancelled = run([
+      ...retrying,
+      { type: "auto_retry_end", success: false, attempt: 1, finalError: "Retry cancelled" },
+      { type: "agent_settled", aborted: true },
+    ]);
+    expect(cancelled.events.at(-1)).toEqual({
+      kind: "group-end",
+      groupId: "run-1",
+      at: 6000,
+      stopped: true,
+    });
+    expect(cancelled.state.retrying).toBe(false);
+    // The run settled still retrying, not stopped: it ends on the model's error.
+    const failed = run([...retrying, { type: "agent_settled", aborted: false }]);
+    expect(failed.events.at(-1)).toEqual({
+      kind: "group-end",
+      groupId: "run-1",
+      at: 5000,
+      error: "overloaded",
+    });
+  });
+
   it("drops a model error once a later reply in the run goes through", () => {
     const { events } = run([
       { type: "agent_start" },

@@ -101,6 +101,21 @@ export function fromPiEvent(
     return { state: rest, events: [groupEnd(groupId, at, { error: modelError, stopped })] };
   }
 
+  if (type === "agent_settled") {
+    // The run is over, retries included. A group still waiting on a retry ends
+    // here: stopped if the user stopped it (a cancelled retry, say).
+    const aborted = event.aborted === true;
+    if (state.retrying) {
+      const { modelError, ...rest } = state;
+      const error = modelError ?? "The model kept failing, so Orbit stopped retrying";
+      return {
+        state: { ...rest, retrying: false },
+        events: [groupEnd(groupId, at, aborted ? { stopped: true } : { error })],
+      };
+    }
+    return { state, events: [] };
+  }
+
   if (type === "error") {
     // The runtime itself failed; the group stops, with whatever it said.
     const said = typeof event.message === "string" && event.message.trim() ? event.message : "";
