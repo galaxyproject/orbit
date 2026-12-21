@@ -163,6 +163,13 @@ export class WhatsHappeningInlineElement extends NarrationView {
     else delete this.dataset.tone;
   }
 
+  /** Only the message's own work: a line ticking for everyone else's cost every chat line a redraw a second. */
+  protected override get live(): boolean {
+    if (!this.userMessageId) return false;
+    const ids = new Set(groupsForUserMessage(this.state, this.userMessageId).map((g) => g.id));
+    return currentActivity(this.state).some((line) => line.groupId && ids.has(line.groupId));
+  }
+
   override render() {
     const ctx = this.context;
     const groups = this.userMessageId ? groupsForUserMessage(ctx.state, this.userMessageId) : [];

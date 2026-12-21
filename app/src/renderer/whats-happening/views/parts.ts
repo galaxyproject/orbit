@@ -114,12 +114,18 @@ export class NarrationView extends LitElement {
     this.#stopTicker();
   }
 
-  protected override updated(changed: PropertyValues<this>): void {
-    if (changed.has("state") || changed.has("now")) this.#syncTicker();
+  // Any property may change what is live (a chat line learns its message late), so check on every update.
+  protected override updated(_changed: PropertyValues<this>): void {
+    this.#syncTicker();
+  }
+
+  /** Whether what this view draws changes with the clock; while it does, it redraws every second. */
+  protected get live(): boolean {
+    return currentActivity(this.state).length > 0;
   }
 
   #syncTicker(): void {
-    const busy = this.now === undefined && currentActivity(this.state).length > 0;
+    const busy = this.now === undefined && this.live;
     if (busy && !this.#ticker) {
       this.#ticker = setInterval(() => {
         this.#clock = Date.now();

@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { advance, EMPTY_STATE } from "../app/src/renderer/whats-happening/core/narrator.js";
 import type {
@@ -591,6 +591,30 @@ describe("<whats-happening-inline>", () => {
       result: { data: { outputs: [{ id: "d8", hid: 8, name: "out" }], jobs: [] }, success: true },
     },
   ];
+
+  it("redraws every second only while its own message's work is going", async () => {
+    vi.useFakeTimers({ now: 10_000 });
+    try {
+      const state = play([
+        ...asked("m1", "Trim", 0, "u1"),
+        { kind: "group-end", groupId: "m1", at: 1_000 },
+        ...asked("m2", "Map", 9_000, "u2"),
+        { kind: "model", groupId: "m2", at: 9_000, activity: "thinking" },
+      ]);
+      const done = await inline({ state, userMessageId: "u1" });
+      const going = await inline({ state, userMessageId: "u2" });
+      // Learning its message late still starts the clock.
+      const late = await inline({ state });
+      late.userMessageId = "u2";
+      await late.updateComplete;
+      const draws = [done, going, late].map((el) => vi.spyOn(el, "render"));
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(draws.map((d) => d.mock.calls.length)).toEqual([0, 3, 3]);
+      expect(line(going)).toBe("Thinking… · 4s so far");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 
   it("draws nothing for a message with no work, or without a message", async () => {
     const state = play(asked("m1", "Hi", 0, "u1"));
