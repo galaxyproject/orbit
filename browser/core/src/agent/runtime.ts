@@ -31,6 +31,7 @@ import { probeWindow, resolve, type LlmConfig, type Target } from "./providers";
 import {
   modelsOf,
   SCHEMA,
+  startOf,
   thisBuild,
   usageTotals,
   type ExportedEntry,
@@ -408,10 +409,9 @@ export class Runtime {
         init: async (tx, id) => {
           const ids: EntryId[] = [];
           for (const { head, ...entry } of document.entries) {
+            const start = head === undefined ? undefined : startOf(head, ids.length);
             const placed =
-              head === undefined
-                ? {}
-                : { head: head === "self" ? ("self" as const) : ids[head.entry] };
+              start === undefined ? {} : { head: start === "self" ? start : ids[start] };
             ids.push((await tx.appendEntry(id, { ...entry, ...placed })).id);
           }
           Object.assign(await tx.doc(Binding, id), {

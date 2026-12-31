@@ -37,9 +37,9 @@ import { createPageRecordStore } from "../../../../../extensions/orbit/record-st
 import { registerArtifactKinds } from "../../artifacts/kinds";
 import { DEFAULT_BRAND, type Brand } from "../brand";
 import { Binding, FollowUps, heldBy } from "../documents";
-import { connectGalaxy, connectWeb, galaxyFetch } from "../galaxy";
+import { connectGalaxy, connectWeb, galaxyFetch, type Galaxy } from "../galaxy";
 import { galaxyTools } from "../galaxy-extras";
-import { recordsOn, slugForSession, type RecordSummary } from "../records";
+import { recordsOn, slugForSession, type PreviousRecord, type RecordSummary } from "../records";
 import type { SessionReason } from "../pi-host";
 import type { Submission } from "@earendil-works/pi-durable";
 import { processTools } from "../processes";
@@ -48,6 +48,7 @@ import { watchChat } from "../events";
 import { artifactsIn, context, Runtime, type Placement } from "../runtime";
 import type { AgentFlavor } from "../tools";
 import type { Python } from "../tool";
+import type { SessionDocument } from "../saved";
 import { galaxyExtras, granted, shellTool, type ShellToolHost } from "./adapter";
 import type { OpenRequest, PageMessage, Waiting, WorkerMessage } from "../worker";
 import { bootOrbit, closeOrbit, type OrbitBoot } from "./boot";
@@ -67,12 +68,15 @@ export interface OrbitWorkerEnv {
   /** The address a relative Galaxy root resolves against. */
   base(): string;
   python(request: OpenRequest): Python;
-  /** Storage and the submission ledger for this Galaxy user; memory when the user is unknown. */
+  /**
+   * Storage and the submission ledger for this Galaxy user; memory when the user is unknown.
+   * `earlier` names the database the browser's previous brain kept for the user, when it is there.
+   */
   keep(
     brand: Brand,
     user: string | undefined,
     request: OpenRequest,
-  ): Promise<{ storage: Storage; ledger: SubmissionLedger; unkept?: string }>;
+  ): Promise<{ storage: Storage; ledger: SubmissionLedger; unkept?: string; earlier?: string }>;
   /** The directory each conversation's record key and side files go under. */
   root: string;
   /** How a shipped skill body is read, where fetching it beside the bundle won't do (Node). */
@@ -507,27 +511,70 @@ async function boot(request: OpenRequest, started: { generation: number; attempt
     throw err;
   }
   runtime = opened;
+  // What the previous version left: its conversations stay in their own database, unopened, and
+  // its records are only listed, never bound, so nothing here writes to or polls either.
+  const earlier = (records: PreviousRecord[] = []) => {
+    if (keeping.earlier || records.length) {
+      post({ type: "earlier", ...(keeping.earlier ? { store: keeping.earlier } : {}), records });
+    }
+  };
   if (request.saved) {
-    return begin(await runtime.open(request.saved.document, request.saved.id), "resume", unkept);
+    const { document, previous } = await ownRecordOnly(
+      runtime.galaxy,
+      request.saved.document,
+      brand,
+    );
+    earlier(previous);
+    return begin(await runtime.open(document, request.saved.id), "resume", unkept);
   }
   const kept = await runtime.kept(request.placement);
-  if (kept) return begin(kept, "resume", unkept);
+  if (kept) {
+    earlier();
+    return begin(kept, "resume", unkept);
+  }
   // As in the browser brain: the history's records say which sessions it had, and the user says
   // which one this is, if any.
-  let records: RecordSummary[] = [];
+  let found: Awaited<ReturnType<typeof recordsOn>> = { records: [], previous: [] };
   let recordsProblem: string | undefined;
   try {
     const historyId = request.placement.historyId;
-    records = historyId ? await recordsOn(runtime.galaxy, historyId, orbitBrand(brand)) : [];
+    if (historyId) found = await recordsOn(runtime.galaxy, historyId, orbitBrand(brand));
   } catch (e) {
     recordsProblem = String((e as Error)?.message ?? e);
   }
+  const { records } = found;
+  earlier(found.previous);
   if (records.length) {
     choosing = { placement: request.placement, records, unkept };
     post({ type: "recoverable", records });
     return;
   }
   return begin(await runtime.create(request.placement), "startup", unkept, recordsProblem);
+}
+
+/**
+ * A saved session keeps its record page only when that page is Orbit's record on the save's
+ * history. A save from the previous version names that version's notebook, which Orbit can't read
+ * or poll: the conversation starts a record of its own, made on its first write, and the old
+ * notebook is listed to read in Galaxy with the rest of that version's, as on a new launch.
+ */
+async function ownRecordOnly(galaxy: Galaxy, document: SessionDocument, brand: Brand) {
+  const pageId = document.session.recordPageId;
+  let records: RecordSummary[] = [];
+  let previous: PreviousRecord[] = [];
+  try {
+    if (document.history_id) {
+      ({ records, previous } = await recordsOn(galaxy, document.history_id, orbitBrand(brand)));
+    }
+  } catch {
+    // Not said, unlike on a new launch, where it means a new notebook: the save opens as it is,
+    // and left unbound, the record's first write finds Orbit's own page again by its slug.
+  }
+  if (!pageId || records.some((r) => r.pageId === pageId)) {
+    return { document, previous };
+  }
+  const { recordPageId: _old, ...session } = document.session;
+  return { document: { ...document, session }, previous };
 }
 
 async function begin(

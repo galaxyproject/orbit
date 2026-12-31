@@ -20,6 +20,8 @@ type Message = { type: string; [key: string]: unknown };
 /** A fake Galaxy holding pages, and a hold the test can put on one page's writes. */
 function galaxy(
   seed: Array<{ id: string; slug: string; content: string; deleted?: boolean }> = [],
+  user?: string,
+  listingsDown = 0,
 ) {
   const pages = new Map<
     string,
@@ -27,6 +29,7 @@ function galaxy(
   >(seed.map((page) => [page.id, { history_id: "h1", ...page }]));
   const puts: string[] = [];
   let created = 0;
+  let down = listingsDown;
   let hold: { page: string; gate: Promise<void> } | undefined;
   let waiting = 0;
   let jobHold: Promise<void> | undefined;
@@ -35,8 +38,14 @@ function galaxy(
   const handle = async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
     const path = url.pathname;
-    if (path === "/api/users/current") return json({ err_msg: "no session" }, 500);
+    if (path === "/api/users/current") {
+      return user ? json({ id: user }) : json({ err_msg: "no session" }, 500);
+    }
     if (path === "/api/pages" && request.method === "GET") {
+      if (down > 0) {
+        down -= 1;
+        return json({ err_msg: "History is not accessible by user" }, 403);
+      }
       const history = url.searchParams.get("history_id");
       return json([...pages.values()].filter((p) => p.history_id === history));
     }
@@ -103,6 +112,15 @@ function galaxy(
   };
 }
 
+/** The record page the current conversation is bound to. */
+async function boundPage() {
+  const { orbitSession } = await import("./worker");
+  const { runtime, conversation } = orbitSession();
+  const { Binding } = await import("../documents");
+  const { context } = await import("../runtime");
+  return (await runtime!.harness.snapshot(Binding, conversation!.id, context))?.pageId;
+}
+
 /** A page event that lands a tool's result: the call has ended. */
 const toolResultLanded = (e: Message) =>
   e.type === "message_end" &&
@@ -115,9 +133,21 @@ async function worker(
   config: Record<string, unknown> = {},
   seed: Parameters<typeof galaxy>[0] = [],
   flavor: object = {},
+  {
+    user,
+    request = {},
+    listingsDown = 0,
+  }: {
+    /** Who Galaxy says is signed in; nobody by default, so storage is in memory. */
+    user?: string;
+    /** More of the open request, such as a saved session. */
+    request?: Record<string, unknown>;
+    /** How many of the first history page listings Galaxy refuses. */
+    listingsDown?: number;
+  } = {},
 ) {
   vi.resetModules();
-  const fake = galaxy(seed);
+  const fake = galaxy(seed, user, listingsDown);
   let asked = 0;
   const prompts: string[] = [];
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -153,6 +183,7 @@ async function worker(
         ...config,
       },
       placement: { historyId: "h1" },
+      ...request,
     },
   });
   await vi.waitFor(
@@ -311,6 +342,266 @@ describe("the Orbit worker", { timeout: 30_000 }, () => {
       expect(fake.pages.size).toBe(1);
       expect(page.content).toContain("sort by count");
       expect(page.content).toContain("## Results\nsorted");
+    });
+  });
+
+  describe("what the previous version left", () => {
+    const OLD_SESSION = "0d4c0a3e-5f1b-4c2d-9e8f-112233445566";
+    const OLDER_SESSION = "7b1e2f30-aaaa-4bbb-8ccc-0123456789ab";
+    const olit = {
+      brand: {
+        id: "olit",
+        name: "Olit",
+        previousDatabase: true,
+        previousRecords: [
+          /^olit-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+          /^notebook-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i,
+        ],
+      },
+    };
+    const previous = [
+      { id: "page-prose", slug: `olit-${OLD_SESSION}`, content: "- Status: submitted" },
+      { id: "page-nb", slug: `notebook-${OLDER_SESSION}`, content: "Older prose." },
+    ];
+    const submit = [
+      () => toolCall("run_tool", { history_id: "h1", tool_id: "cat1", inputs: {} }),
+      () => text("submitted"),
+    ];
+
+    it("lists its records apart from Orbit's, never as ones to continue", async () => {
+      const seed = [
+        ...previous,
+        { id: "page-new", slug: "olit-orbit-sess-a", content: "Orbit's record." },
+      ];
+      const { seen } = await worker([], undefined, undefined, seed, olit);
+      expect(seen("recoverable")).toHaveLength(1);
+      expect(seen("recoverable")[0].records).toEqual([
+        expect.objectContaining({ pageId: "page-new", sessionId: "sess-a" }),
+      ]);
+      expect(seen("earlier")).toHaveLength(1);
+      const earlier = seen("earlier")[0].records as Array<{ pageId: string }>;
+      expect(earlier.map((r) => r.pageId).sort()).toEqual(["page-nb", "page-prose"]);
+    });
+
+    it("starts a new session when only its records are on the history, listing them", async () => {
+      const { posted, seen } = await worker([], undefined, undefined, previous, olit);
+      expect(seen("recoverable")).toEqual([]);
+      expect(seen("ready")).toHaveLength(1);
+      expect(seen("earlier")[0].records).toHaveLength(2);
+      // Before ready, so the page shows it ahead of the greeting.
+      const at = (type: string) => posted.findIndex((m) => m.type === type);
+      expect(at("earlier")).toBeLessThan(at("ready"));
+    });
+
+    it("never binds, writes to or polls one of its records, even when the page names it", async () => {
+      const seed = [
+        ...previous,
+        { id: "page-new", slug: "olit-orbit-sess-a", content: "Orbit's record." },
+      ];
+      const { fake, send, seen } = await worker(submit, undefined, undefined, seed, olit);
+      send({ type: "recover", pageId: "page-prose" });
+      await vi.waitFor(() => expect(seen("ready")).toHaveLength(1), { timeout: 10_000 });
+      send({ type: "submit", text: "run cat on it" });
+      await vi.waitFor(() => expect(fake.pages.size).toBe(4), { timeout: 10_000 });
+      const made = [...fake.pages.values()].at(-1)!;
+      expect(made.slug).toMatch(/^olit-orbit-/);
+      expect(fake.puts).not.toContain("page-prose");
+      expect(fake.puts).not.toContain("page-nb");
+      expect(await boundPage()).toBe(made.id);
+    });
+
+    describe("a saved session", () => {
+      const OLD_PAGE = "0dd0000000000001";
+      const ORBIT_PAGE = "0dd0000000000002";
+      /** A save naming `recordPageId` as its record, as both versions write one. */
+      const saved = (
+        sessionId: string,
+        recordPageId: string | null,
+        historyId: string | null = "h1",
+      ) => ({
+        saved: {
+          id: "saved-1",
+          document: {
+            olit_session: 5,
+            ...(historyId ? { history_id: historyId } : {}),
+            session: {
+              id: sessionId,
+              title: "earlier",
+              createdAt: "2026-10-21T10:00:00.000Z",
+              updatedAt: "2026-10-21T10:05:00.000Z",
+              turn: 1,
+              ...(recordPageId ? { recordPageId } : {}),
+              models: [],
+              usage: { input: 0, output: 0, cost: null },
+            },
+            entries: [
+              { kind: "pi.user", model: [{ role: "user", content: "first", timestamp: 1 }] },
+            ],
+          },
+        },
+      });
+      it("from the previous version starts a record of its own, and lists its notebook to read", async () => {
+        const seed = [
+          { id: OLD_PAGE, slug: `olit-${OLD_SESSION}`, content: "- Status: submitted" },
+        ];
+        const { fake, send, seen } = await worker(submit, undefined, undefined, seed, olit, {
+          request: saved(OLD_SESSION, OLD_PAGE),
+        });
+        expect(seen("ready")).toHaveLength(1);
+        expect(await boundPage()).toBeUndefined();
+        const earlier = seen("earlier")[0]?.records as Array<{ pageId: string }> | undefined;
+        expect(earlier?.map((r) => r.pageId)).toEqual([OLD_PAGE]);
+        send({ type: "submit", text: "run cat on it" });
+        await vi.waitFor(() => expect(fake.pages.size).toBe(2), { timeout: 10_000 });
+        const made = [...fake.pages.values()].at(-1)!;
+        expect(made.slug).toBe(`olit-orbit-${OLD_SESSION}`);
+        expect(fake.puts).not.toContain(OLD_PAGE);
+        expect(await boundPage()).toBe(made.id);
+      });
+
+      it("whose history can't be listed leaves its page unbound, and lists nothing", async () => {
+        const seed = [
+          { id: OLD_PAGE, slug: `olit-${OLD_SESSION}`, content: "- Status: submitted" },
+        ];
+        const { fake, send, seen } = await worker(submit, undefined, undefined, seed, olit, {
+          request: saved(OLD_SESSION, OLD_PAGE),
+          listingsDown: 1,
+        });
+        expect(seen("ready")).toHaveLength(1);
+        expect(await boundPage()).toBeUndefined();
+        expect(seen("earlier")).toEqual([]);
+        // Galaxy is back by the first write, which makes Orbit's own record.
+        send({ type: "submit", text: "run cat on it" });
+        await vi.waitFor(() => expect(fake.pages.size).toBe(2), { timeout: 10_000 });
+        const made = [...fake.pages.values()].at(-1)!;
+        expect(made.slug).toBe(`olit-orbit-${OLD_SESSION}`);
+        expect(fake.puts).not.toContain(OLD_PAGE);
+        expect(await boundPage()).toBe(made.id);
+      });
+
+      it("that names no history leaves its page unbound", async () => {
+        const seed = [
+          { id: OLD_PAGE, slug: `olit-${OLD_SESSION}`, content: "- Status: submitted" },
+        ];
+        const { seen } = await worker([], undefined, undefined, seed, olit, {
+          request: saved(OLD_SESSION, OLD_PAGE, null),
+        });
+        expect(seen("ready")).toHaveLength(1);
+        expect(await boundPage()).toBeUndefined();
+        expect(seen("earlier")).toEqual([]);
+      });
+
+      it("that names no record page still lists the previous version's notebooks", async () => {
+        const { seen } = await worker([], undefined, undefined, previous, olit, {
+          request: saved(OLD_SESSION, null),
+        });
+        expect(seen("ready")).toHaveLength(1);
+        expect(await boundPage()).toBeUndefined();
+        const earlier = seen("earlier")[0]?.records as Array<{ pageId: string }> | undefined;
+        expect(earlier?.map((r) => r.pageId).sort()).toEqual(["page-nb", "page-prose"]);
+      });
+
+      it("Orbit wrote keeps its record page", async () => {
+        const seed = [{ id: ORBIT_PAGE, slug: "olit-orbit-sess-a", content: "Orbit's record." }];
+        const { seen } = await worker([], undefined, undefined, seed, olit, {
+          request: saved("sess-a", ORBIT_PAGE),
+        });
+        expect(seen("ready")).toHaveLength(1);
+        expect(await boundPage()).toBe(ORBIT_PAGE);
+        expect(seen("earlier")).toEqual([]);
+      });
+    });
+
+    it("lists nothing old for a flavor that names no previous records", async () => {
+      const { seen } = await worker([], undefined, undefined, previous);
+      expect(seen("earlier")).toEqual([]);
+      expect(seen("ready")).toHaveLength(1);
+    });
+
+    describe("its conversations, in the browser's files", () => {
+      /** Storage the test can say holds the previous version's database, without OPFS. */
+      async function withPool(files: string[], unkept?: string) {
+        const { MemoryStorage } = await import("@earendil-works/pi-durable");
+        const { createMemoryLedger } =
+          await import("../../../../../extensions/orbit/submission-ledger");
+        const opened: string[] = [];
+        const probed: string[] = [];
+        // The browser's files outlive a worker, so a later boot finds what an earlier one kept.
+        const storage = Object.assign(new MemoryStorage(), { close: async () => {} });
+        vi.doMock("../storage", async (original) => ({
+          ...(await original<typeof import("../storage")>()),
+          holdStorage: async () => {},
+          openStorage: async (name: string) => {
+            opened.push(name);
+            return { storage, ...(unkept ? { unkept } : {}) };
+          },
+          poolHolds: async (name: string, pool: string) => {
+            probed.push(`${pool}/${name}`);
+            return files.includes(`/${pool}/${name}.sqlite3`);
+          },
+        }));
+        vi.doMock("./ledger", async (original) => ({
+          ...(await original<typeof import("./ledger")>()),
+          opfsFile: () => ({ read: async () => undefined, write: async () => {} }),
+          openLedger: async () => ({ ledger: createMemoryLedger() }),
+        }));
+        return { opened, probed };
+      }
+
+      afterEach(() => {
+        vi.doUnmock("../storage");
+        vi.doUnmock("./ledger");
+      });
+
+      it("says when the previous version's database is in the pool, without opening it", async () => {
+        const { opened } = await withPool(["/olit/olit-u1.sqlite3", "/olit/olit-u1-orbit.sqlite3"]);
+        const { seen } = await worker([], undefined, undefined, [], olit, { user: "u1" });
+        expect(seen("ready")).toHaveLength(1);
+        expect(seen("earlier")).toEqual([
+          expect.objectContaining({ store: "olit-u1", records: [] }),
+        ]);
+        expect(opened).toEqual(["olit-u1-orbit"]);
+      });
+
+      it("says so again on a conversation the browser kept", async () => {
+        await withPool(["/olit/olit-u1.sqlite3", "/olit/olit-u1-orbit.sqlite3"]);
+        const first = await worker([], undefined, undefined, [], olit, { user: "u1" });
+        expect(first.seen("ready")).toHaveLength(1);
+        const before = await import("./worker");
+        const kept = before.orbitSession().conversation!.id;
+        await before.stopOrbitWorker();
+        const { seen } = await worker([], undefined, undefined, [], olit, { user: "u1" });
+        expect(seen("ready")).toHaveLength(1);
+        // Resumed, not a new conversation.
+        expect((await import("./worker")).orbitSession().conversation?.id).toBe(kept);
+        expect(seen("earlier")).toEqual([
+          expect.objectContaining({ store: "olit-u1", records: [] }),
+        ]);
+      });
+
+      it("isn't looked for when the browser can't keep files", async () => {
+        const { probed } = await withPool(["/olit/olit-u1.sqlite3"], "storage is blocked");
+        const { seen } = await worker([], undefined, undefined, [], olit, { user: "u1" });
+        expect(seen("ready")).toHaveLength(1);
+        expect(seen("earlier")).toEqual([]);
+        expect(probed).toEqual([]);
+      });
+
+      it("isn't looked for by a flavor with no previous version", async () => {
+        // A build before Orbit's brain kept the bare flavor's conversations under the same name.
+        const { probed } = await withPool(["/orbit/orbit-u1.sqlite3"]);
+        const { seen } = await worker([], undefined, undefined, [], {}, { user: "u1" });
+        expect(seen("ready")).toHaveLength(1);
+        expect(seen("earlier")).toEqual([]);
+        expect(probed).toEqual([]);
+      });
+
+      it("says nothing when the pool holds only this version's database", async () => {
+        await withPool(["/olit/olit-u1-orbit.sqlite3", "/olit/olit-u2.sqlite3"]);
+        const { seen } = await worker([], undefined, undefined, [], olit, { user: "u1" });
+        expect(seen("ready")).toHaveLength(1);
+        expect(seen("earlier")).toEqual([]);
+      });
     });
   });
 
