@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { validateToolArguments } from "@earendil-works/pi-ai/utils/validation";
 import { setGalaxyTransport } from "../extensions/orbit/galaxy-api";
 import {
   GALAXY_OP_POLICY,
@@ -9,7 +10,11 @@ import {
 } from "../extensions/orbit/galaxy-op-policy";
 import { GALAXY_DEADLINE_MS } from "../extensions/orbit/galaxy-tool-wrap";
 import { malformedIdsRefusal } from "../extensions/orbit/galaxy-page-ops";
-import { setRecordStore, withRecordLock } from "../extensions/orbit/record-store";
+import {
+  NEW_NOTEBOOK_PAGE,
+  setRecordStore,
+  withRecordLock,
+} from "../extensions/orbit/record-store";
 import { createPageRecordStore } from "../extensions/orbit/record-store-page";
 import { renderJobYaml } from "../extensions/orbit/galaxy-job-block";
 import { orbitToGalaxyMarkdown } from "../extensions/orbit/galaxy-markdown-adapter";
@@ -783,6 +788,26 @@ describe("update_page on a conversation's notebook page that doesn't exist yet",
     expect(g.create).toHaveBeenCalledTimes(1);
     expect(g.store.pageId).toBe(MADE);
     expect(g.pages.get(MADE)).toBe("# Notebook\n\n## Plan\nA\n");
+  });
+
+  it("makes the page on a first write that names the stand-in, and writes there", async () => {
+    const g = notebookGalaxy();
+    const tool = opsTool("update_page");
+    const args = validateToolArguments(
+      { name: tool.name, description: tool.description, parameters: tool.parameters },
+      {
+        type: "toolCall",
+        id: "call-1",
+        name: tool.name,
+        arguments: prepared({ page_id: NEW_NOTEBOOK_PAGE, content: "# Notebook\n\n## Plan\nA\n" }),
+      },
+    );
+    const result = await runOp("update_page", args);
+    expect(result.isError).toBe(false);
+    expect(g.create).toHaveBeenCalledTimes(1);
+    expect(g.store.pageId).toBe(MADE);
+    expect(g.pages.get(MADE)).toBe("# Notebook\n\n## Plan\nA\n");
+    expect(g.seen.map((s) => s.path)).not.toContain(`/api/pages/${NEW_NOTEBOOK_PAGE}`);
   });
 
   it("writes a later call that leaves page_id out, or names it, to the same page", async () => {

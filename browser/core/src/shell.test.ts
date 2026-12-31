@@ -82,8 +82,7 @@ describe("a flavor with no session store", () => {
 });
 
 describe("dispose", () => {
-  // Orbit's ChatPanel adds document listeners of its own that only the renderer could detach.
-  it("ends the worker and detaches the pane's document listeners", async () => {
+  it("ends the worker and detaches the pane's and the chat's document listeners", async () => {
     const worker = fakeWorker();
     const listening = vi.spyOn(document, "addEventListener");
     const handle = await mountOrbitBrowser(container, {
@@ -96,13 +95,15 @@ describe("dispose", () => {
       .filter(([type]) => type === "mousemove" || type === "mouseup")
       .map(([, , options]) => (options as AddEventListenerOptions | undefined)?.signal)
       .filter(Boolean);
-    expect(signals).toHaveLength(2);
+    expect(signals).toHaveLength(3);
+    const buttons = document.querySelectorAll(".chat-copy-btn").length;
     handle.dispose();
     for (const signal of signals) {
       expect(signal?.aborted).toBe(true);
     }
     expect(worker.terminate).toHaveBeenCalledTimes(1);
     expect(container.childElementCount).toBe(0);
+    expect(document.querySelectorAll(".chat-copy-btn")).toHaveLength(buttons - 1);
     listening.mockRestore();
   });
 

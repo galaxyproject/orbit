@@ -148,6 +148,20 @@ async function fetchMode(): Promise<"remote" | "desktop"> {
     return { opened: true };
   },
   getConfig: () => invoke("config:get"),
+  getGalaxyStatus: async () => {
+    const cfg = (await invoke("config:get")) as {
+      galaxy?: {
+        active?: string;
+        profiles?: Record<string, { url?: string | null; apiKey?: string; hasApiKey?: boolean }>;
+      };
+    } | null;
+    const active = cfg?.galaxy?.active;
+    const profile = active ? cfg?.galaxy?.profiles?.[active] : undefined;
+    const url = profile?.url || null;
+    return { connected: Boolean(url && (profile?.hasApiKey || profile?.apiKey)), url };
+  },
+  getGalaxyUser: () => Promise.reject(new Error("not available in the web shell")),
+  openGalaxyHistory: async (_url: string) => ({ opened: false }),
   saveConfig: (config: unknown) => invoke("config:save", config),
   provideLlmKey: (provider: string, key: string) =>
     invoke("agent:provide-llm-key", { provider, key }),

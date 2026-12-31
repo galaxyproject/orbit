@@ -356,3 +356,140 @@ describe("copy button stylesheet (#534)", () => {
     }
   });
 });
+
+describe("a disposed panel", () => {
+  it("removes its copy button and stops listening to document events", () => {
+    const { container, btn } = setup();
+    const before = new Set(document.querySelectorAll(".chat-copy-btn"));
+    const panel = new ChatPanel(container);
+    const own = [...document.querySelectorAll<HTMLButtonElement>(".chat-copy-btn")].find(
+      (b) => !before.has(b),
+    )!;
+    panel.dispose();
+    expect(own.isConnected).toBe(false);
+
+    currentSelection = makeSelection(container, "after the panel went");
+    selectionchange();
+    expect(own.hidden).toBe(true);
+    expect(btn.hidden).toBe(false);
+  });
+
+  it("stops handling copies and plan-draft clicks on its container", () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const panel = new ChatPanel(container);
+    container.innerHTML =
+      '<div class="plan-draft-card" data-plan-draft-body="plan"><button class="plan-draft-approve"></button></div>';
+    const actions = vi.fn();
+    container.addEventListener("plan-draft-action", actions);
+    panel.dispose();
+
+    currentSelection = makeSelection(container, "copied after the panel went");
+    const copy = new Event("copy", { bubbles: true, cancelable: true });
+    Object.defineProperty(copy, "clipboardData", { value: { setData: vi.fn() } });
+    container.dispatchEvent(copy);
+    expect(copy.defaultPrevented).toBe(false);
+
+    container.querySelector<HTMLButtonElement>(".plan-draft-approve")!.click();
+    expect(actions).not.toHaveBeenCalled();
+    expect(container.querySelector(".plan-draft-card")!.classList.contains("approved")).toBe(false);
+  });
+});
+
+describe("a panel outside the document's own tree", () => {
+  function inShadow(): { host: HTMLElement; container: HTMLElement; btn: HTMLButtonElement } {
+    const host = document.body.appendChild(document.createElement("div"));
+    const pane = host.attachShadow({ mode: "open" }).appendChild(document.createElement("div"));
+    const container = pane.appendChild(document.createElement("div"));
+    container.getBoundingClientRect = () =>
+      ({ top: 0, bottom: 700, left: 0, right: 900 }) as DOMRect;
+    new ChatPanel(container);
+    return { host, container, btn: container.nextElementSibling as HTMLButtonElement };
+  }
+
+  function composedSelection(container: HTMLElement, text: string, host: HTMLElement) {
+    const node = container.appendChild(document.createTextNode(text));
+    return {
+      ...COLLAPSED,
+      rangeCount: 1,
+      anchorNode: host,
+      focusNode: host,
+      getRangeAt: () => document.createRange(),
+      getComposedRanges: () => [
+        { startContainer: node, startOffset: 0, endContainer: node, endOffset: text.length },
+      ],
+    };
+  }
+
+  it("puts the copy button beside its container, in the same tree", () => {
+    const { container, btn } = inShadow();
+    expect(btn.classList.contains("chat-copy-btn")).toBe(true);
+    expect(btn.getRootNode()).toBe(container.getRootNode());
+    expect(document.querySelector(".chat-copy-btn")).toBeNull();
+  });
+
+  it("copies the selection a shadow root hides from the document as markdown", () => {
+    const { host, container } = inShadow();
+    currentSelection = composedSelection(container, "hello world", host) as FakeSelection;
+    let data: string | undefined;
+    const event = new Event("copy", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", {
+      value: { setData: (_type: string, value: string) => (data = value) },
+    });
+    container.dispatchEvent(event);
+    expect(data).toBe("hello world");
+    expect(event.defaultPrevented).toBe(true);
+  });
+
+  it("reads the selection where getComposedRanges takes the shadow roots as arguments", () => {
+    const { host, container } = inShadow();
+    const node = container.appendChild(document.createTextNode("hello world"));
+    currentSelection = {
+      ...COLLAPSED,
+      rangeCount: 1,
+      anchorNode: host,
+      focusNode: host,
+      getComposedRanges: (...roots: unknown[]) => {
+        if (!(roots[0] instanceof ShadowRoot)) throw new TypeError("not a ShadowRoot");
+        return [{ startContainer: node, startOffset: 0, endContainer: node, endOffset: 11 }];
+      },
+    } as FakeSelection;
+    let data: string | undefined;
+    const event = new Event("copy", { bubbles: true, cancelable: true });
+    Object.defineProperty(event, "clipboardData", {
+      value: { setData: (_type: string, value: string) => (data = value) },
+    });
+    container.dispatchEvent(event);
+    expect(data).toBe("hello world");
+  });
+
+  it("keeps the button for a click on it that the shadow root retargets to its host", () => {
+    const { host, btn } = inShadow();
+    btn.hidden = false;
+    const icon = btn.querySelector("svg")!;
+    const event = new MouseEvent("mousedown", { bubbles: true, composed: true });
+    Object.defineProperty(event, "composedPath", { value: () => [icon, btn, host, document] });
+    host.dispatchEvent(event);
+    expect(btn.hidden).toBe(false);
+  });
+});
+
+describe("the copy button under a containing block", () => {
+  it("lands where the selection is when an ancestor offsets fixed positions", () => {
+    const plain = setup();
+    currentSelection = makeSelection(plain.container, "hello world");
+    selectionchange();
+    const placed = { top: plain.btn.style.top, left: plain.btn.style.left };
+
+    document.body.innerHTML = "";
+    const { container, btn } = setup();
+    btn.getBoundingClientRect = () =>
+      ({ top: parseFloat(btn.style.top) + 150, left: parseFloat(btn.style.left) + 300 }) as DOMRect;
+    currentSelection = makeSelection(container, "hello world");
+    selectionchange();
+    const landed = btn.getBoundingClientRect();
+    expect(btn.hidden).toBe(false);
+    expect(`${landed.top}px`).toBe(placed.top);
+    expect(`${landed.left}px`).toBe(placed.left);
+  });
+});
