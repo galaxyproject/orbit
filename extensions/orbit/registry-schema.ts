@@ -69,12 +69,18 @@ export interface Attempt {
     dispatch_id: string;
     reserved_at: string;
     state: "reserved" | "submitted" | "submission_unknown" | "released";
+    /** sha256 of the canonical wire request, stored before dispatch so unknown/attribute paths keep it. */
+    request_digest?: string;
   };
 
   submission?: {
     invocation_id?: string;
     job_id?: string;
+    /** Full plural job cohort for mapped-over tool runs, persisted atomically at finalization. */
+    job_ids?: string[];
     dataset_id?: string;
+    /** Non-empty when Galaxy reported partial batch/mapping errors alongside started jobs. */
+    partial_errors?: string[];
     submitted_at: string;
     submitted_by: "harness" | "agent" | "unknown" | "pre-existing";
     server_verified: boolean;
@@ -481,7 +487,7 @@ function parseAttempt(v: unknown, path: string): Attempt {
   if (o.reservation !== undefined) {
     const p = `${path}.reservation`;
     const r = rec(o.reservation, p);
-    attempt.reservation = {
+    const reservation: NonNullable<Attempt["reservation"]> = {
       dispatch_id: str(r.dispatch_id, `${p}.dispatch_id`),
       reserved_at: str(r.reserved_at, `${p}.reserved_at`),
       state: oneOf(
@@ -490,6 +496,10 @@ function parseAttempt(v: unknown, path: string): Attempt {
         `${p}.state`,
       ),
     };
+    if (r.request_digest !== undefined) {
+      reservation.request_digest = digest(r.request_digest, `${p}.request_digest`);
+    }
+    attempt.reservation = reservation;
   }
 
   if (o.submission !== undefined) {
@@ -544,6 +554,16 @@ function parseAttempt(v: unknown, path: string): Attempt {
         at: str(d.at, `${p}.dispatch_recheck.at`),
       },
     };
+    if (s.job_ids !== undefined) {
+      attempt.submission.job_ids = arr(s.job_ids, `${p}.job_ids`).map((x, i) =>
+        str(x, `${p}.job_ids[${i}]`),
+      );
+    }
+    if (s.partial_errors !== undefined) {
+      attempt.submission.partial_errors = arr(s.partial_errors, `${p}.partial_errors`).map((x, i) =>
+        str(x, `${p}.partial_errors[${i}]`),
+      );
+    }
     for (const k of ["invocation_id", "job_id", "dataset_id"] as const) {
       if (attempt.submission[k] === undefined) delete attempt.submission[k];
     }

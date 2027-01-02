@@ -29,7 +29,9 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import * as path from "path";
 import { stringify as stringifyYaml } from "yaml";
+import { readEnv } from "../../shared/orbit-env.js";
 import { appendActivityEvent } from "./activity";
+import { loadConfig } from "./config";
 import { getGalaxyConfig } from "./galaxy-api";
 import {
   isTerminalJobState,
@@ -66,8 +68,21 @@ import {
   provenanceRelativePath,
   writeProvenanceSidecar,
 } from "./galaxy-provenance";
-import { getCurrentStepAnchor, getNotebookPath, setCurrentStepAnchor } from "./state";
+import {
+  getCurrentHistoryId,
+  getCurrentStepAnchor,
+  getNotebookPath,
+  setCurrentStepAnchor,
+} from "./state";
 import { setDispatchPins, submissionLedger, type PinnedDispatch } from "./submission-ledger";
+import {
+  canonicalJson,
+  normalizeServerUrl,
+  sha256Hex,
+  type AttemptKind as RegistryAttemptKind,
+} from "./registry";
+import { getSessionRegistry } from "./registry-runtime";
+import { recordUngatedAttempt } from "./registry-submit";
 import { ulid } from "./ulid";
 import type { GalaxyToolFamily } from "../../shared/galaxy-tool-family.js";
 import { installedCapabilityProfile } from "../../shared/capability-profile-installed.js";
@@ -726,6 +741,8 @@ async function captureSubmission(
   // registration: the block is already written.
   const provenance = await recordAttempt(notebookPath, submission, dispatch, written);
 
+  recordUngatedInRegistry(toolName, submission, dispatch, written);
+
   note("submission.registered", {
     tool: toolName,
     attempt_id: dispatch.attemptId,
@@ -790,6 +807,66 @@ async function recordAttempt(
   } catch (err) {
     console.error("[submission-capture] provenance record not written:", err);
     return null;
+  }
+}
+
+function shouldRecordUngated(): boolean {
+  if (readEnv("TRUSTED_RECORD") === "1") return true;
+  return loadConfig().evidenceGate?.recordUngated === true;
+}
+
+const UPLOAD_SUBMISSION_TOOLS = new Set([
+  "upload_file_from_url",
+  "upload_file",
+  "galaxy_upload_local_file",
+]);
+
+/**
+ * Record a raw Galaxy submission (`run_tool`, `invoke_workflow`, `run_user_tool`)
+ * into the approval registry when strict ungated recording is enabled,
+ * deduplicated by `(server_url, invocation_id | job_ids)` so a `loom_submit`
+ * attempt is never duplicated or overwritten.
+ */
+function recordUngatedInRegistry(
+  toolName: string,
+  submission: ParsedSubmission,
+  dispatch: Dispatch,
+  written: WriteOutcome,
+): void {
+  if (dispatch.replayed || !shouldRecordUngated()) return;
+  if (!written.wroteInvocation && written.wroteJobs.length === 0) return;
+  const session = getSessionRegistry();
+  if (!session || session.store.mode !== "writer") return;
+
+  const galaxyUrl = getGalaxyConfig()?.url;
+  if (galaxyUrl && normalizeServerUrl(galaxyUrl) !== session.store.serverUrl) return;
+
+  try {
+    const kind: RegistryAttemptKind = written.wroteInvocation
+      ? "workflow"
+      : toolName === "run_user_tool"
+        ? "udt"
+        : UPLOAD_SUBMISSION_TOOLS.has(toolName)
+          ? "upload"
+          : "tool";
+    const historyId =
+      submission.historyId ??
+      submission.jobs?.find((j) => j.historyId)?.historyId ??
+      getCurrentHistoryId() ??
+      "unknown";
+    recordUngatedAttempt(session.store, {
+      attemptId: dispatch.attemptId,
+      kind,
+      stepAnchor: dispatch.stepAnchor,
+      historyId,
+      run: written.wroteInvocation
+        ? { invocation_id: written.wroteInvocation }
+        : { job_id: written.wroteJobs[0], job_ids: written.wroteJobs },
+      requestDigest: sha256Hex(canonicalJson({ tool: toolName, args: dispatch.args })),
+      now: dispatch.submittedAt,
+    });
+  } catch (err) {
+    console.error("[submission-capture] ungated registry record not written:", err);
   }
 }
 

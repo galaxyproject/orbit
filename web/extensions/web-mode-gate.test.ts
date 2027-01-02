@@ -200,8 +200,27 @@ describe("shouldBlockTool", () => {
     "notebook_push_to_galaxy",
     "skills_fetch",
     "mcp_read_output",
+    "loom_propose",
+    "loom_submit",
   ])("permits curated remote-surface tool %s", (toolName) => {
     expect(shouldBlockTool(toolName, { foo: "bar" }, allowlist, cwd)).toBeUndefined();
+  });
+
+  it("permits loom_submit under trustedRecord while denying raw Galaxy submission tools", () => {
+    expect(
+      shouldBlockTool(
+        "loom_submit",
+        { proposal_id: "prop-1", spec_revision: "a".repeat(64) },
+        allowlist,
+        cwd,
+        "trustedRecord",
+      ),
+    ).toBeUndefined();
+    for (const rawTool of ["run_tool", "invoke_workflow", "run_user_tool"]) {
+      expect(shouldBlockTool(rawTool, {}, allowlist, cwd, "trustedRecord")).toMatchObject({
+        block: true,
+      });
+    }
   });
 
   // Egress, experiments, and unknown/future tools are denied by default --
@@ -369,6 +388,23 @@ describe("web-mode-gate registration (default export)", () => {
     ).toMatchObject({ block: true });
     // curated remote surface passes through
     expect(await handler({ toolName: "run_tool", input: {} })).toBeUndefined();
+    expect(await handler({ toolName: "loom_submit", input: {} })).toBeUndefined();
+  });
+
+  it("enforces trustedRecord profile when ORBIT_TRUSTED_RECORD=1 is set", async () => {
+    const saved = process.env.ORBIT_TRUSTED_RECORD;
+    process.env.ORBIT_TRUSTED_RECORD = "1";
+    try {
+      const handler = loadHandler();
+      expect(await handler({ toolName: "loom_submit", input: {} })).toBeUndefined();
+      expect(await handler({ toolName: "run_tool", input: {} })).toMatchObject({ block: true });
+      expect(await handler({ toolName: "invoke_workflow", input: {} })).toMatchObject({
+        block: true,
+      });
+    } finally {
+      if (saved === undefined) delete process.env.ORBIT_TRUSTED_RECORD;
+      else process.env.ORBIT_TRUSTED_RECORD = saved;
+    }
   });
 });
 
